@@ -53,6 +53,27 @@ function loadKeypair(filePath: string): Keypair {
   return Keypair.fromSecretKey(Uint8Array.from(raw));
 }
 
+async function withRpcRetry<T>(fn: () => Promise<T>, attempts = 3, baseDelayMs = 600): Promise<T> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (err: any) {
+      lastErr = err;
+      const msg = String(err?.message || err);
+      const transient =
+        msg.includes("Internal error") ||
+        msg.includes("429") ||
+        msg.includes("502") ||
+        msg.includes("503") ||
+        msg.includes("timeout");
+      if (!transient || i === attempts - 1) throw err;
+      await new Promise((r) => setTimeout(r, baseDelayMs * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
 async function runTick(connection: Connection, keeper: Keypair, pmClient: PmAmmClient): Promise<void> {
   const collateralMint = new PublicKey(PM_AMM_COLLATERAL_MINT);
   let vault = await fetchLpVault(connection, VAULT_ID, collateralMint);
@@ -89,11 +110,10 @@ async function runTick(connection: Connection, keeper: Keypair, pmClient: PmAmmC
     return;
   }
 
-  let [nowSec, rulesMap, allocations] = await Promise.all([
-    fetchOnChainClockSeconds(connection),
-    fetchMarketRulesMap(connection),
-    fetchAllVaultAllocations(connection, vault.publicKey),
-  ]);
+  // Run getProgramAccounts queries sequentially with retry to avoid hosted Surfpool Internal error bursts.
+  let nowSec = await withRpcRetry(() => fetchOnChainClockSeconds(connection));
+  const rulesMap = await withRpcRetry(() => fetchMarketRulesMap(connection));
+  let allocations = await withRpcRetry(() => fetchAllVaultAllocations(connection, vault.publicKey));
 
   let allocByMarket = new Map(allocations.map((a) => [a.market.toBase58(), a]));
   const pmProgramId = new PublicKey(PM_AMM_PROGRAM_ID);
@@ -201,11 +221,9 @@ async function runTick(connection: Connection, keeper: Keypair, pmClient: PmAmmC
 
   // Re-fetch vault & allocations after deallocation so freed idle USDC rotates immediately in the same tick.
   if (didDeallocate) {
-    const [refreshedVault, refreshedAllocs, refreshedClock] = await Promise.all([
-      fetchLpVault(connection, VAULT_ID, collateralMint),
-      fetchAllVaultAllocations(connection, vault.publicKey),
-      fetchOnChainClockSeconds(connection),
-    ]);
+    const refreshedVault = await withRpcRetry(() => fetchLpVault(connection, VAULT_ID, collateralMint));
+    const refreshedAllocs = await withRpcRetry(() => fetchAllVaultAllocations(connection, vault.publicKey));
+    const refreshedClock = await withRpcRetry(() => fetchOnChainClockSeconds(connection));
     if (refreshedVault) vault = refreshedVault;
     allocations = refreshedAllocs;
     allocByMarket = new Map(allocations.map((a) => [a.market.toBase58(), a]));
@@ -222,7 +240,7 @@ async function runTick(connection: Connection, keeper: Keypair, pmClient: PmAmmC
   const ns = pmClient.program.account as unknown as {
     market: { all(): Promise<Array<{ publicKey: PublicKey; account: any }>> };
   };
-  const allMarkets = await ns.market.all();
+  const allMarkets = await withRpcRetry(() => ns.market.all());
 
   const candidates = allMarkets
     .map((m) => {
@@ -298,15 +316,23 @@ async function main() {
     return;
   }
 
-  const safeTick = () =>
-    runTick(connection, keeper, pmClient).catch((err) => {
+  let tickRunning = false;
+  const safeTick = async () => {
+    if (tickRunning) return;
+    tickRunning = true;
+    try {
+      await runTick(connection, keeper, pmClient);
+    } catch (err: any) {
       const msg = err?.message || String(err);
       if (msg.includes("fetch failed") || msg.includes("ECONNREFUSED")) {
         console.warn(`[lp-keeper] RPC unreachable at ${RPC_URL}, retrying in ${Math.round(POLL_MS / 1000)}s...`);
       } else {
         console.error("[lp-keeper] Tick error:", msg);
       }
-    });
+    } finally {
+      tickRunning = false;
+    }
+  };
 
   await safeTick();
   setInterval(safeTick, POLL_MS);

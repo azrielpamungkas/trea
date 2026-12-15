@@ -80,6 +80,7 @@ pub fn create_event_market(
     rule.source_url = url_bytes;
     rule.condition_hash = condition_hash;
     rule.event_yes_on_match = event_yes_on_match;
+    rule.cg_id = [0u8; 32];
 
     Ok(())
 }

@@ -23,6 +23,7 @@ pub struct MarketRule {
     pub source_url: [u8; 128],
     pub condition_hash: [u8; 32],
     pub event_yes_on_match: bool,
+    pub cg_id: [u8; 32],
 }
 
 impl MarketRule {
@@ -30,8 +31,8 @@ impl MarketRule {
     // + 2 max_conf_bps + 8 expiry + 1 resolved + 1 winning_yes + 8 resolved_price
     // + 8 resolved_at + 1 authority_bump + 1 bump
     // + 1 rule_kind + 1 is_greater_or_equal + 32 velocity_oracle + 8 initial_liquidity
-    // + 1 source_url_len + 128 source_url + 32 condition_hash + 1 event_yes_on_match
-    pub const LEN: usize = 8 + 32 + 32 + 32 + 8 + 4 + 2 + 8 + 1 + 1 + 8 + 8 + 1 + 1 + 1 + 1 + 32 + 8 + 1 + 128 + 32 + 1;
+    // + 1 source_url_len + 128 source_url + 32 condition_hash + 1 event_yes_on_match + 32 cg_id
+    pub const LEN: usize = 8 + 32 + 32 + 32 + 8 + 4 + 2 + 8 + 1 + 1 + 8 + 8 + 1 + 1 + 1 + 1 + 32 + 8 + 1 + 128 + 32 + 1 + 32;
 }
 
 #[account]

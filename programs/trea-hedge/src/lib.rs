@@ -8,71 +8,11 @@ pub mod state;
 
 use instructions::*;
 
-declare_id!("2ZBcyqxeFq3VWGuiGK1G2VX3r6irC5wzrqs16HwYm84y");
+declare_id!("2b8BkDPHHQeZTuHtJagp39ktmmHroqip552jw3orpCwa");
 
 #[program]
 pub mod trea_hedge {
     use super::*;
-
-    pub fn create_pyth_market(
-        ctx: Context<CreatePythMarket>,
-        market_id: u64,
-        end_ts: i64,
-        name: String,
-        initial_price_bps: u16,
-        feed_id: [u8; 32],
-        target_price: i64,
-        target_exponent: i32,
-        max_conf_bps: u16,
-        authority_funding_lamports: u64,
-    ) -> Result<()> {
-        instructions::create_pyth_market(
-            ctx,
-            market_id,
-            end_ts,
-            name,
-            initial_price_bps,
-            feed_id,
-            target_price,
-            target_exponent,
-            max_conf_bps,
-            authority_funding_lamports,
-        )
-    }
-
-    pub fn resolve_with_pyth(ctx: Context<ResolveWithPyth>) -> Result<()> {
-        instructions::resolve_with_pyth(ctx)
-    }
-
-    pub fn create_velocity_market(
-        ctx: Context<CreateVelocityMarket>,
-        market_id: u64,
-        expiry: i64,
-        name: String,
-        initial_price_bps: u16,
-        asset_code: u8,
-        target_price_e8: i64,
-        is_greater_or_equal: bool,
-        initial_liquidity_l0: u64,
-        authority_funding_lamports: u64,
-    ) -> Result<()> {
-        instructions::create_velocity_market(
-            ctx,
-            market_id,
-            expiry,
-            name,
-            initial_price_bps,
-            asset_code,
-            target_price_e8,
-            is_greater_or_equal,
-            initial_liquidity_l0,
-            authority_funding_lamports,
-        )
-    }
-
-    pub fn resolve_with_velocity_oracle(ctx: Context<ResolveWithVelocityOracle>) -> Result<()> {
-        instructions::resolve_with_velocity_oracle(ctx)
-    }
 
     pub fn create_event_market(
         ctx: Context<CreateEventMarket>,
@@ -221,5 +161,35 @@ pub mod trea_hedge {
 
     pub fn claim_operator_fees(ctx: Context<ClaimOperatorFees>) -> Result<()> {
         instructions::claim_operator_fees(ctx)
+    }
+
+    pub fn create_trea_oracle_market(
+        ctx: Context<CreateTreaOracleMarket>,
+        market_id: u64,
+        end_ts: i64,
+        name: String,
+        initial_price_bps: u16,
+        cg_feed_id: [u8; 32],
+        target_price_e8: i64,
+        is_greater_or_equal: bool,
+        authority_funding_lamports: u64,
+        cg_id: [u8; 32],
+    ) -> Result<()> {
+        instructions::create_trea_oracle_market(
+            ctx,
+            market_id,
+            end_ts,
+            name,
+            initial_price_bps,
+            cg_feed_id,
+            target_price_e8,
+            is_greater_or_equal,
+            authority_funding_lamports,
+            cg_id,
+        )
+    }
+
+    pub fn resolve_with_trea_oracle(ctx: Context<ResolveWithTreaOracle>) -> Result<()> {
+        instructions::resolve_with_trea_oracle(ctx)
     }
 }

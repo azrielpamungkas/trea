@@ -71,23 +71,15 @@ export const RPC_PRESETS: RpcPreset[] = [
 
 export const SURFPOOL_PRESET_IDS = new Set(["localnet", "trea-demo"]);
 
-const RPC_STORAGE_KEY = "trea_active_rpc_preset";
-
 export function getActiveRpcPreset(): RpcPreset {
-  if (typeof window !== "undefined") {
-    const saved = window.localStorage.getItem(RPC_STORAGE_KEY);
-    const match = RPC_PRESETS.find((p) => p.id === saved);
-    if (match) return match;
-  }
   if (import.meta.env?.VITE_SOLANA_RPC_URL) {
     const envUrl = import.meta.env.VITE_SOLANA_RPC_URL;
-    // When the env value is one of the presets, return the preset so the RPC
-    // switcher still has a matching option instead of an unmapped "env" id.
     const samePreset = RPC_PRESETS.find((p) => p.rpcUrl === envUrl);
     if (samePreset) return samePreset;
+    const isLocal = envUrl.includes("127.0.0.1") || envUrl.includes("localhost");
     return {
       id: "env",
-      label: "Surfpool RPC",
+      label: isLocal ? "Localnet RPC" : "Solana Devnet",
       rpcUrl: envUrl,
       wsUrl:
         import.meta.env?.VITE_SOLANA_WS_URL ||
@@ -97,10 +89,8 @@ export function getActiveRpcPreset(): RpcPreset {
   return RPC_PRESETS[0];
 }
 
-export function setActiveRpcPreset(id: string): void {
-  if (typeof window !== "undefined") {
-    window.localStorage.setItem(RPC_STORAGE_KEY, id);
-  }
+export function setActiveRpcPreset(_id: string): void {
+  // RPC preset persistence disabled
 }
 
 const activeRpc = getActiveRpcPreset();

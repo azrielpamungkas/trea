@@ -82,12 +82,16 @@ All CoinGecko requests are routed through Supabase Edge Functions (`cg-proxy` an
 
 ---
 
-## Screenshots
+## Demo Previews (GIFs)
 
-- ![Trade Terminal & Wick Shield](docs/screenshots/trade-wick-shield.png)
-- ![Outcomes Directory](docs/screenshots/outcomes-directory.png)
-- ![Outcome Detail](docs/screenshots/outcome-detail.png)
-- ![Auto-LP Vaults](docs/screenshots/vaults-directory.png)
+- **Perps + Wick Shield Execution:**
+  ![Perps & Wick Shield](docs/screenshots/perps-wick-shield.gif)
+- **pm-AMM Prediction Markets (`/outcomes`):**
+  ![Outcomes pm-AMM](docs/screenshots/outcomes-pm.gif)
+- **DEX Strategy Backtester (Survivorship-Bias-Free):**
+  ![DEX Backtester](docs/screenshots/dex-backtester.gif)
+- **TreaOracle Pull-Oracle Tracker (`/oracle`):**
+  ![TreaOracle Tracker](docs/screenshots/trea-oracle.gif)
 
 ---
 

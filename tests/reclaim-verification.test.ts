@@ -28,8 +28,8 @@ describe("Reclaim Protocol zkTLS MVP integration", () => {
   it("uses the expected orgId and trea_hedge programId across server and web", () => {
     expect(RECLAIM_ORG_ID).toBe("1c327249-574c-43f6-ba52-b60045c18957");
     expect(WEB_RECLAIM_ORG_ID).toBe("1c327249-574c-43f6-ba52-b60045c18957");
-    expect(TREA_HEDGE_PROGRAM_ID).toBe("2ZBcyqxeFq3VWGuiGK1G2VX3r6irC5wzrqs16HwYm84y");
-    expect(PERP_PM_RESOLVER_PROGRAM_ID).toBe("2ZBcyqxeFq3VWGuiGK1G2VX3r6irC5wzrqs16HwYm84y");
+    expect(TREA_HEDGE_PROGRAM_ID).toBe("2b8BkDPHHQeZTuHtJagp39ktmmHroqip552jw3orpCwa");
+    expect(PERP_PM_RESOLVER_PROGRAM_ID).toBe("2b8BkDPHHQeZTuHtJagp39ktmmHroqip552jw3orpCwa");
   });
 
   it("generates a Reclaim on-chain proof bound to conditionHash and builds resolve_with_zktls tx", async () => {
@@ -48,7 +48,7 @@ describe("Reclaim Protocol zkTLS MVP integration", () => {
 
     expect(proof.ok).toBe(true);
     expect(proof.orgId).toBe("1c327249-574c-43f6-ba52-b60045c18957");
-    expect(proof.programId).toBe("2ZBcyqxeFq3VWGuiGK1G2VX3r6irC5wzrqs16HwYm84y");
+    expect(proof.programId).toBe("2b8BkDPHHQeZTuHtJagp39ktmmHroqip552jw3orpCwa");
     expect(proof.claimInfoHashHex).toBe(expectedHash);
 
     const claimInfoHash = Buffer.from(proof.claimInfoHashHex, "hex");

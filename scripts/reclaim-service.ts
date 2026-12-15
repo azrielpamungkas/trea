@@ -8,7 +8,7 @@ import {
 } from "@reclaimprotocol/zk-fetch";
 
 export const RECLAIM_ORG_ID = "1c327249-574c-43f6-ba52-b60045c18957";
-export const TREA_HEDGE_PROGRAM_ID = "2ZBcyqxeFq3VWGuiGK1G2VX3r6irC5wzrqs16HwYm84y";
+export const TREA_HEDGE_PROGRAM_ID = "2b8BkDPHHQeZTuHtJagp39ktmmHroqip552jw3orpCwa";
 export const DEFAULT_WITNESS_ADDRESS = "0x244897572368eadf65bfbc5aec98d8e5443a9072";
 
 export interface ReclaimVerifyRequest {

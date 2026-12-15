@@ -14,7 +14,7 @@ import { OutcomeCard } from "../outcomes/OutcomeCard";
 import type { MarketListItem } from "../../lib/predictive";
 import { OrderSideToggle } from "./OrderSideToggle";
 
-const PRO_ORDER_TYPES = [
+export const PRO_ORDER_TYPES = [
   "Chase",
   "Scale",
   "Stop Limit",
@@ -159,7 +159,7 @@ export function PerpOrderTicket({
   const [limitPrice, setLimitPrice] = useState<string>("");
   const [sizeUnit, setSizeUnit] = useState<"ASSET" | "USDC">("USDC");
   const [reduceOnly, setReduceOnly] = useState(false);
-  const [collateralAsset] = useState<"USDT">("USDT");
+  const [collateralAsset] = useState<"USDC">("USDC");
   const [tif, setTif] = useState<"GTC" | "IOC" | "ALO">("GTC");
   const [tpslEnabled, setTpslEnabled] = useState(false);
   const [tpMode, setTpMode] = useState<"price" | "gain">("price");
@@ -267,8 +267,7 @@ export function PerpOrderTicket({
   };
 
   const usdcBal = agentWallet?.splBalances?.usdc ?? walletBalance?.usdc ?? 0;
-  const usdtBal = agentWallet?.splBalances?.usdt ?? walletBalance?.usdt ?? 0;
-  const availableUsdc = usdcBal + usdtBal + freeVelocityUsdt;
+  const availableUsdc = usdcBal + freeVelocityUsdt;
   const maxMarginUsd = availableUsdc;
   const exceedsBalance = !equityAsset && collateralUsdc > maxMarginUsd;
   const isProSelected = PRO_ORDER_TYPES.includes(orderKind as (typeof PRO_ORDER_TYPES)[number]);
@@ -365,15 +364,11 @@ export function PerpOrderTicket({
           <span className="shrink-0 text-muted">Available USD Balance</span>
           <div
             className="flex flex-wrap items-center justify-end gap-1.5 font-mono tabular-nums"
-            title={`USDC ${usdcBal.toFixed(2)} + USDT ${usdtBal.toFixed(2)} + Velocity margin ${freeVelocityUsdt.toFixed(2)}`}
+            title={`USDC ${usdcBal.toFixed(2)}`}
           >
             <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-surface/65 px-2.5 py-1 text-xs font-medium text-ink/95">
               <TokenBadge symbol="usdc" size={14} />
               <span>{usdcBal.toFixed(2)}</span>
-            </span>
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-surface/65 px-2.5 py-1 text-xs font-medium text-ink/95">
-              <TokenBadge symbol="usdt" size={14} />
-              <span>{usdtBal.toFixed(2)}</span>
             </span>
           </div>
         </div>

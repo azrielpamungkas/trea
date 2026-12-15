@@ -9,7 +9,7 @@ import {
 import { ActionButton, Button } from "../ui";
 import { useAppStore } from "../../store/useAppStore";
 import { useToastStore } from "../../store/useToastStore";
-import { SPL_MINTS, getVelocityUsdtMint, PM_AMM_COLLATERAL_MINT, SOLANA_RPC_URL, getExplorerAddressUrl, getExplorerTxUrl } from "../../config";
+import { SPL_MINTS, PM_AMM_COLLATERAL_MINT, SOLANA_RPC_URL, getExplorerAddressUrl, getExplorerTxUrl } from "../../config";
 import {
   airdropSol,
   buildOnChainTradingAccount,
@@ -21,20 +21,12 @@ import {
 import { useTradingSessionGate } from "../../hooks/useTradingSessionGate";
 import { parseSolanaTxError } from "../../lib/solanaErrors";
 import { confirmSignature } from "../../lib/confirmTx";
-import {
-  buildDepositVaultTx,
-  buildWithdrawVaultTx,
-  fetchOnChainVaultState,
-  type OnChainVaultState,
-} from "../../lib/trea-core";
 import { UnifiedAccountSummary } from "./UnifiedAccountSummary";
 import { DepositModal, type DepositAsset } from "./DepositModal";
 import { WithdrawModal } from "./WithdrawModal";
 import {
-  buildWithdrawVelocityUsdtTx,
-  fetchVelocityDepositedUsdt,
   type ActivePerpItem,
-} from "../../lib/velocity-perps";
+} from "../../lib/trea-perps";
 
 interface AccountMarginSidebarProps {
   effectiveAddress: string;
@@ -57,26 +49,10 @@ export function AccountMarginSidebar({
   const [vaultBusy, setVaultBusy] = useState(false);
   const [vaultAmountSol, setVaultAmountSol] = useState("0.1");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [vaultState, setVaultState] = useState<OnChainVaultState | null>(null);
-  const [velocityUsdt, setVelocityUsdt] = useState<number>(0);
 
   const availableSol = agentWallet?.balance?.sol ?? 0;
   const availableUsdc = agentWallet?.splBalances?.usdc ?? 0;
   const targetAddress = agentWallet?.agentAddress || effectiveAddress;
-
-  const refreshVault = async () => {
-    if (!targetAddress) return;
-    const [state, depUsdt] = await Promise.all([
-      fetchOnChainVaultState(connection, targetAddress),
-      fetchVelocityDepositedUsdt(connection, new PublicKey(targetAddress)).catch(() => 0),
-    ]);
-    setVaultState(state);
-    setVelocityUsdt(depUsdt);
-  };
-
-  useEffect(() => {
-    refreshVault();
-  }, [connection, targetAddress, availableUsdc, filledPositions.length]);
 
   useEffect(() => {
     if ((!withdrawOpen && !depositInfoOpen) || !effectiveAddress) return;
@@ -86,7 +62,6 @@ export function AccountMarginSidebar({
         if (active && updated) setAgentWallet(updated);
       })
       .catch(() => {});
-    refreshVault();
     return () => {
       active = false;
     };
@@ -149,13 +124,11 @@ export function AccountMarginSidebar({
 
       if (kind === "deposit" && surfpool) {
         sig = await fundTradingAccountViaSurfpool(connection, kp.publicKey, amt, asset);
-      } else if (kind === "deposit" && (asset === "USDT" || asset === "USDC")) {
+      } else if (kind === "deposit" && asset === "USDC") {
         if (!publicKey || !sendTransaction) {
-          throw new Error(`Connect your main Solana wallet to transfer ${asset} to Trading Account.`);
+          throw new Error("Connect your main Solana wallet to transfer USDC to Trading Account.");
         }
-        const mint = new PublicKey(
-          asset === "USDT" ? getVelocityUsdtMint() : PM_AMM_COLLATERAL_MINT
-        );
+        const mint = new PublicKey(PM_AMM_COLLATERAL_MINT);
         const fromAta = getAssociatedTokenAddressSync(mint, publicKey);
         const toAta = getAssociatedTokenAddressSync(mint, kp.publicKey);
         const rawAmt = BigInt(Math.max(1, Math.round(amt * 1_000_000)));
@@ -164,28 +137,24 @@ export function AccountMarginSidebar({
         tx.add(createTransferInstruction(fromAta, toAta, publicKey, rawAmt));
         sig = await sendTransaction(tx, connection);
         await confirmSignature(connection, sig, "confirmed");
-      } else {
-        if (kind === "deposit") {
-          const tradingBal = await connection.getBalance(kp.publicKey, "confirmed");
-          const requiredLamports = Math.round(amt * LAMPORTS_PER_SOL) + 5_000_000;
-          if (tradingBal < requiredLamports) {
-            throw new Error(
-              `Insufficient SOL in Trading Account (${(tradingBal / LAMPORTS_PER_SOL).toFixed(4)} SOL). Click 'Airdrop 1 SOL' first.`
-            );
-          }
+      } else if (kind === "deposit") {
+        if (!publicKey || !sendTransaction) {
+          throw new Error("Connect your main Solana wallet to transfer SOL to Trading Account.");
         }
-        const tx =
-          kind === "deposit"
-            ? await buildDepositVaultTx(connection, kp.publicKey, amt)
-            : await buildWithdrawVaultTx(connection, kp.publicKey, amt);
-        tx.partialSign(kp);
-        sig = await connection.sendRawTransaction(tx.serialize());
+        const lamports = Math.max(1, Math.round(amt * LAMPORTS_PER_SOL));
+        const tx = new Transaction().add(
+          SystemProgram.transfer({
+            fromPubkey: publicKey,
+            toPubkey: kp.publicKey,
+            lamports,
+          })
+        );
+        sig = await sendTransaction(tx, connection);
         await confirmSignature(connection, sig, "confirmed");
+      } else {
+        throw new Error("SOL Vault withdraw is deprecated; withdraw SOL directly from Trading Account.");
       }
 
-      if (!surfpool) {
-        await refreshVault();
-      }
       if (effectiveAddress) {
         const updated = await buildOnChainTradingAccount(connection, effectiveAddress);
         setAgentWallet(updated);
@@ -260,8 +229,7 @@ export function AccountMarginSidebar({
         if (solBal < 5_000) {
           throw new Error("Insufficient SOL in Trading Account to pay transaction fee.");
         }
-        const mintAddr = asset === "USDT" ? getVelocityUsdtMint() : PM_AMM_COLLATERAL_MINT;
-        const mint = new PublicKey(mintAddr);
+        const mint = new PublicKey(PM_AMM_COLLATERAL_MINT);
         let fromAccount = getAssociatedTokenAddressSync(mint, kp.publicKey);
         const toAta = getAssociatedTokenAddressSync(mint, publicKey);
         const bal = await connection.getTokenAccountBalance(fromAccount, "confirmed").catch(() => null);
@@ -284,28 +252,6 @@ export function AccountMarginSidebar({
         const targetRaw = BigInt(Math.round(amount * 1e6));
         if (targetRaw <= 0n) {
           throw new Error("Amount must be at least 0.000001.");
-        }
-
-        if (asset === "USDT" && rawAmt < targetRaw && filledPositions.length === 0) {
-          const shortfallUsdt = Number(targetRaw - rawAmt) / 1e6;
-          for (const subId of [0, 1]) {
-            const dep = await fetchVelocityDepositedUsdt(connection, kp.publicKey, [subId]).catch(() => 0);
-            if (dep <= 0.05) continue;
-            const pull = Math.min(shortfallUsdt, dep > 1 ? dep - 0.5 : dep * 0.85);
-            if (pull <= 0.01) continue;
-            const { tx: wTx } = await buildWithdrawVelocityUsdtTx({
-              connection,
-              walletPubkey: kp.publicKey,
-              amountUsdt: pull,
-              subAccountId: subId,
-              reduceOnly: true,
-            });
-            wTx.sign(kp);
-            const wSig = await connection.sendRawTransaction(wTx.serialize());
-            await confirmSignature(connection, wSig, "confirmed");
-          }
-          const refreshed = await connection.getTokenAccountBalance(fromAccount, "confirmed").catch(() => null);
-          rawAmt = BigInt(refreshed?.value?.amount || "0");
         }
 
         const transferRaw = rawAmt < targetRaw ? rawAmt : targetRaw;
@@ -349,8 +295,8 @@ export function AccountMarginSidebar({
   };
 
   const solPrice = markPrices.SOL ?? 0;
-  const totalDeposited = vaultState?.totalDepositedSol ?? 0;
-  const lockedMargin = vaultState?.lockedMarginSol ?? 0;
+  const totalDeposited = availableSol;
+  const lockedMargin = 0;
 
   const { totalNotionalUsd, unrealizedPnlUsd } = filledPositions.reduce(
     (acc, pos) => {
@@ -373,7 +319,7 @@ export function AccountMarginSidebar({
   );
 
   const maintenanceMarginUsd = totalNotionalUsd * 0.03125;
-  const portfolioValueUsd = availableUsdc + velocityUsdt + unrealizedPnlUsd;
+  const portfolioValueUsd = availableUsdc + unrealizedPnlUsd;
   const ratioPct =
     portfolioValueUsd > 0
       ? Math.min(100, (maintenanceMarginUsd / portfolioValueUsd) * 100)
@@ -381,7 +327,7 @@ export function AccountMarginSidebar({
   const accountLeverage =
     portfolioValueUsd > 0 && totalNotionalUsd > 0
       ? totalNotionalUsd / portfolioValueUsd
-      : vaultState?.maxLeverage ?? 0;
+      : 0;
 
   const { gateState, openConnectWallet, openEstablishModal } = useTradingSessionGate();
 
@@ -437,7 +383,6 @@ export function AccountMarginSidebar({
         mainWalletAddress={publicKey?.toBase58() ?? ""}
         availableSol={availableSol}
         availableUsdc={availableUsdc}
-        availableUsdt={(agentWallet?.splBalances?.usdt ?? 0) + (filledPositions.length === 0 ? velocityUsdt : 0)}
         busy={vaultBusy}
         statusMsg={statusMsg}
         onWithdraw={handleWithdrawToMainWallet}
@@ -452,7 +397,6 @@ export function AccountMarginSidebar({
         maintenanceMarginUsd={maintenanceMarginUsd}
         leverage={accountLeverage}
         usdcBalance={agentWallet?.splBalances?.usdc ?? 0}
-        usdtBalance={agentWallet?.splBalances?.usdt ?? 0}
       />
     </div>
   );

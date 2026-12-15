@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CoinGeckoAttribution, Select, Tabs } from "../ui";
+import { Select, Tabs } from "../ui";
 import type { TokenChartCandle } from "./TokenTradingChart";
 
 export interface LiveTradeTick {
@@ -307,17 +307,13 @@ export function OrderBookPanel({
                 </span>
               </div>
               <div className="flex justify-between py-0.5">
-                <span className="text-neutral-400">Total (USDT)</span>
+                <span className="text-neutral-400">Total (USDC)</span>
                 <span className="font-medium text-white">
                   ${tooltipStats.totalUsd.toLocaleString(undefined, { maximumFractionDigits: 2 })}
                 </span>
               </div>
             </div>
           )}
-
-          <div className="mt-1 flex items-center justify-end border-t border-border/50 px-1 pt-1.5">
-            <CoinGeckoAttribution prefix="Ticker & spread by" />
-          </div>
         </div>
       ) : (
         <div className="flex flex-col gap-1 font-mono text-[11px]">

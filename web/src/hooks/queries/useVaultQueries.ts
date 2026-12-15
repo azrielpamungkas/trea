@@ -18,7 +18,7 @@ export function useAllLpVaultsQuery(
   return useQuery({
     queryKey: vaultKeys.list(),
     queryFn: () => fetchAllLpVaults(connection),
-    refetchInterval: options?.refetchInterval ?? 15_000,
+    refetchInterval: options?.refetchInterval ?? 30_000,
   });
 }
 
@@ -30,7 +30,7 @@ export function useLpVaultQuery(
   return useQuery({
     queryKey: vaultKeys.state(vaultId),
     queryFn: () => fetchLpVault(connection, vaultId),
-    refetchInterval: options?.refetchInterval ?? 15_000,
+    refetchInterval: options?.refetchInterval ?? 30_000,
   });
 }
 

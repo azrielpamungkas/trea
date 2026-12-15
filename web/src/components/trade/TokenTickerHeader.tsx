@@ -164,13 +164,13 @@ export function TokenTickerHeader({
           </p>
         </div>
         <div>
-          <span className="border-b border-dashed border-border-hover text-muted">24h Volume (USDT)</span>
+          <span className="border-b border-dashed border-border-hover text-muted">24h Volume (USDC)</span>
           <p className="mt-0.5 font-mono text-[12px] font-medium text-white">
             {formatUsdTotal(volume24hUsd)}
           </p>
         </div>
         <div>
-          <span className="border-b border-dashed border-border-hover text-muted">Open Interest (USDT)</span>
+          <span className="border-b border-dashed border-border-hover text-muted">Open Interest (USDC)</span>
           <p className="mt-0.5 font-mono text-[12px] font-medium text-white">
             {formatUsdTotal(openInterestUsd)}
           </p>

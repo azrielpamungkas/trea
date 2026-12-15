@@ -1,10 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useConnection, useWallet } from "@solana/wallet-adapter-react";
+import { LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { AlertBanner, Button, IconButton, Modal, Select } from "../ui";
 import { CloseIcon, TokenBadge } from "../ui/Icons";
+import { getActiveRpcPreset, PM_AMM_COLLATERAL_MINT } from "../../config";
 import { isSurfpoolRpc } from "../../lib/tradingAccount";
 import { useTradingSessionGate } from "../../hooks/useTradingSessionGate";
 
-export type DepositAsset = "USDT" | "USDC" | "SOL";
+export type DepositAsset = "USDC" | "SOL";
 
 interface DepositModalProps {
   open: boolean;
@@ -29,14 +33,57 @@ export function DepositModal({
   onDeposit,
   onAirdropSol,
 }: DepositModalProps) {
-  const [asset, setAsset] = useState<DepositAsset>("USDT");
-  const [amount, setAmount] = useState("100");
   const isSurfpool = isSurfpoolRpc();
+  const activeRpc = getActiveRpcPreset();
+  const isDevnet = activeRpc.id === "devnet" || activeRpc.rpcUrl.includes("devnet");
+  const chainLabel = isSurfpool
+    ? "Surfpool Local (Instant)"
+    : isDevnet
+    ? "Solana Devnet"
+    : "Solana Mainnet";
+
+  const [asset, setAsset] = useState<DepositAsset>("USDC");
+  const [amount, setAmount] = useState(isDevnet ? "1" : "100");
+  const { connection } = useConnection();
+  const { publicKey } = useWallet();
+  const [mainWalletBal, setMainWalletBal] = useState<{ sol: number; usdc: number } | null>(null);
   const { gateState, openConnectWallet, openEstablishModal } = useTradingSessionGate();
+
+  useEffect(() => {
+    if (!open || isSurfpool || !publicKey) {
+      setMainWalletBal(null);
+      return;
+    }
+    let cancelled = false;
+    const readSpl = async (mintAddr: string) => {
+      try {
+        const ata = getAssociatedTokenAddressSync(new PublicKey(mintAddr), publicKey);
+        const res = await connection.getTokenAccountBalance(ata, "confirmed");
+        return Number(res.value.uiAmount ?? 0);
+      } catch {
+        return 0;
+      }
+    };
+    Promise.all([
+      connection.getBalance(publicKey, "confirmed").then((l) => l / LAMPORTS_PER_SOL).catch(() => 0),
+      readSpl(PM_AMM_COLLATERAL_MINT),
+    ]).then(([sol, usdc]) => {
+      if (!cancelled) setMainWalletBal({ sol, usdc });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isSurfpool, publicKey, connection]);
 
   if (!open) return null;
 
-  const maxBalance = asset === "SOL" ? availableSol : availableUsdc;
+  const maxBalance = mainWalletBal
+    ? asset === "SOL"
+      ? mainWalletBal.sol
+      : mainWalletBal.usdc
+    : asset === "SOL"
+    ? availableSol
+    : availableUsdc;
   const parsedAmount = Number(amount) || 0;
   const canSubmit = gateState === "unlocked" && parsedAmount > 0 && !busy;
   const highHotBalance = availableUsdc > 1000;
@@ -85,8 +132,7 @@ export function DepositModal({
               align="right"
               menuMinWidth={200}
               options={[
-                { value: "USDT", label: "USDT (Perps Collateral)" },
-                { value: "USDC", label: "USDC (pm-AMM Hedge)" },
+                { value: "USDC", label: "USDC (Perps & pm-AMM)" },
                 { value: "SOL", label: "SOL (Gas / Rent)" },
               ]}
               className="px-1.5 py-0.5 font-semibold text-ink"
@@ -95,9 +141,7 @@ export function DepositModal({
 
           <div className="flex items-center justify-between rounded-xl border border-border bg-card px-3.5 py-2.5 text-xs">
             <span className="text-muted">Deposit Chain</span>
-            <span className="font-semibold text-ink">
-              {isSurfpool ? "Surfpool Local (Instant)" : "Solana Mainnet"}
-            </span>
+            <span className="font-semibold text-ink">{chainLabel}</span>
           </div>
 
           <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5 text-xs">

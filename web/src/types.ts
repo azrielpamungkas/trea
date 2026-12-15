@@ -312,19 +312,41 @@ export type DecisionArtifact =
       }>;
       prefill?: TicketPrefill;
     }
-  | {
-      type: "catalyst_matrix";
-      title: string;
-      events: Array<{
-        pubkey: string;
-        name: string;
-        expiryLabel: string;
-        yesOddsPct: number;
-        noOddsPct: number;
-        strategyOption: string;
-      }>;
-      prefill?: TicketPrefill;
-    };
+    | {
+        type: "catalyst_matrix";
+        title: string;
+        events: Array<{
+          pubkey: string;
+          name: string;
+          expiryLabel: string;
+          yesOddsPct: number;
+          noOddsPct: number;
+          strategyOption: string;
+        }>;
+        prefill?: TicketPrefill;
+      }
+    | {
+        type: "backtest_report";
+        title: string;
+        asset: string;
+        poolName: string;
+        poolAddress: string;
+        poolStatus: "active" | "illiquid" | "dead";
+        reserveUsd: number;
+        timeframe: string;
+        candlesAnalyzed: number;
+        totalTrades: number;
+        netReturnPct: number;
+        netPnlUsd: number;
+        maxDrawdownPct: number;
+        winRatePct: number;
+        feePct: number;
+        slippagePct: number;
+        equityCurve?: number[];
+        survivorshipBiasFree: boolean;
+        attribution: string;
+        prefill?: TicketPrefill;
+      };
 
 export interface ChatMessage {
   id: string;

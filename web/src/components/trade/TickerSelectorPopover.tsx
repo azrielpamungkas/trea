@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { useWallet } from "@solana/wallet-adapter-react";
+import { fetchCoinGeckoCatalog, type CoinGeckoMarketAsset } from "../../lib/coingecko";
 import { fetchUserFavorites, saveUserFavorites } from "../../lib/supabase";
 import { SearchIcon, TokenBadge } from "../ui/Icons";
 
@@ -8,19 +9,43 @@ export interface TickerOption {
   symbol: string;
   pair: string;
   badge: string;
-  category: "Crypto" | "Outcomes";
+  image?: string;
+  category: "Crypto" | "xStocks" | "Outcomes";
   leverageLabel: string;
   venue: string;
 }
 
 const DEFAULT_TICKERS: TickerOption[] = [
-  { symbol: "SOL", pair: "SOLUSDT", badge: "sol", category: "Crypto", leverageLabel: "20x", venue: "Velocity" },
-  { symbol: "BTC", pair: "BTCUSDT", badge: "btc", category: "Crypto", leverageLabel: "20x", venue: "Velocity" },
-  { symbol: "ETH", pair: "ETHUSDT", badge: "eth", category: "Crypto", leverageLabel: "20x", venue: "Velocity" },
+  { symbol: "SOL", pair: "SOL-PERP", badge: "sol", category: "Crypto", leverageLabel: "20x", venue: "TreaPerps" },
+  { symbol: "BTC", pair: "BTC-PERP", badge: "btc", category: "Crypto", leverageLabel: "20x", venue: "TreaPerps" },
+  { symbol: "ETH", pair: "ETH-PERP", badge: "eth", category: "Crypto", leverageLabel: "20x", venue: "TreaPerps" },
 ];
 
-const PRIMARY_TABS = ["Favorites", "All", "Futures", "Prediction"] as const;
-type PrimaryTab = (typeof PRIMARY_TABS)[number];
+export const PRIMARY_TABS = ["Favorites", "All", "Futures", "xStocks", "Prediction"] as const;
+export type PrimaryTab = (typeof PRIMARY_TABS)[number];
+
+export function filterTickerOptions(params: {
+  items: TickerOption[];
+  activeTab: PrimaryTab;
+  favorites: string[];
+  query: string;
+  sortAsc: boolean;
+}): TickerOption[] {
+  const q = params.query.trim().toLowerCase();
+  const list = params.items.filter((item) => {
+    if (params.activeTab === "Favorites" && !params.favorites.includes(item.symbol)) return false;
+    if (params.activeTab === "Futures" && item.category !== "Crypto") return false;
+    if (params.activeTab === "xStocks" && item.category !== "xStocks") return false;
+    if (params.activeTab === "Prediction" && item.category !== "Outcomes") return false;
+    if (!q) return true;
+    return (
+      item.symbol.toLowerCase().includes(q) ||
+      item.pair.toLowerCase().includes(q) ||
+      item.venue.toLowerCase().includes(q)
+    );
+  });
+  return params.sortAsc ? [...list].sort((a, b) => a.pair.localeCompare(b.pair)) : list;
+}
 
 interface TickerSelectorPopoverProps {
   open: boolean;
@@ -45,7 +70,21 @@ export function TickerSelectorPopover({
   const [activeTab, setActiveTab] = useState<PrimaryTab>("All");
   const [favorites, setFavorites] = useState<string[]>([]);
   const [sortAsc, setSortAsc] = useState(false);
+  const [catalog, setCatalog] = useState<CoinGeckoMarketAsset[]>([]);
   const [pos, setPos] = useState<{ top: number; left: number }>({ top: 96, left: 16 });
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    fetchCoinGeckoCatalog()
+      .then((items) => {
+        if (active && items.length > 0) setCatalog(items);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   useEffect(() => {
     let active = true;
@@ -97,25 +136,30 @@ export function TickerSelectorPopover({
     });
   };
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const allItems = [...DEFAULT_TICKERS, ...outcomeOptions];
-    const list = allItems.filter((item) => {
-      if (activeTab === "Favorites" && !favorites.includes(item.symbol)) return false;
-      if (activeTab === "Futures" && item.category !== "Crypto") return false;
-      if (activeTab === "Prediction" && item.category !== "Outcomes") return false;
-      if (!q) return true;
-      return (
-        item.symbol.toLowerCase().includes(q) ||
-        item.pair.toLowerCase().includes(q) ||
-        item.venue.toLowerCase().includes(q)
-      );
-    });
-    if (sortAsc) {
-      return [...list].sort((a, b) => a.symbol.localeCompare(b.symbol));
-    }
-    return list;
-  }, [query, activeTab, favorites, sortAsc, outcomeOptions]);
+  const catalogTickers: TickerOption[] = useMemo(() => {
+    if (catalog.length === 0) return DEFAULT_TICKERS;
+    return catalog.map((c) => ({
+      symbol: c.id,
+      pair: `${c.symbol}-PERP`,
+      badge: c.symbol.toLowerCase(),
+      image: c.image,
+      category: c.category === "STOCK" ? "xStocks" : "Crypto",
+      leverageLabel: "20x",
+      venue: "TreaPerps",
+    }));
+  }, [catalog]);
+
+  const filtered = useMemo(
+    () =>
+      filterTickerOptions({
+        items: [...catalogTickers, ...outcomeOptions],
+        activeTab,
+        favorites,
+        query,
+        sortAsc,
+      }),
+    [query, activeTab, favorites, sortAsc, outcomeOptions, catalogTickers]
+  );
 
   if (!open) return null;
 
@@ -213,7 +257,15 @@ export function TickerSelectorPopover({
                       <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
                     </svg>
                   </button>
-                  <TokenBadge symbol={item.badge} size={20} />
+                  {item.image ? (
+                    <img
+                      src={item.image}
+                      alt={item.pair}
+                      className="h-5 w-5 shrink-0 rounded-full border border-border object-cover"
+                    />
+                  ) : (
+                    <TokenBadge symbol={item.badge} size={20} />
+                  )}
                   <div>
                     <p className="font-medium text-ink">{item.pair}</p>
                     <span className="rounded bg-white/10 px-1 py-0.5 text-[10px] text-muted">

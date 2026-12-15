@@ -220,9 +220,10 @@ export async function fetchAllLpVaults(connection: Connection): Promise<LpVaultS
   const disc = await accountDiscriminator("LpVault");
   const accounts = await connection.getProgramAccounts(new PublicKey(PERP_PM_RESOLVER_PROGRAM_ID), {
     commitment: "confirmed",
+    filters: [{ memcmp: { offset: 0, bytes: disc.toString("base64"), encoding: "base64" } }],
   });
   return accounts
-    .filter((a) => a.account.data.length >= 257 && Buffer.from(a.account.data).subarray(0, 8).equals(disc))
+    .filter((a) => a.account.data.length >= 257)
     .map((a) => decodeLpVault(a.pubkey, Buffer.from(a.account.data)))
     .sort((a, b) => {
       if (a.isProtocol !== b.isProtocol) return a.isProtocol ? -1 : 1;
@@ -258,6 +259,10 @@ export async function fetchAllVaultAllocations(
   const disc = await accountDiscriminator("VaultMarketAllocation");
   const accounts = await connection.getProgramAccounts(new PublicKey(PERP_PM_RESOLVER_PROGRAM_ID), {
     commitment: "confirmed",
+    filters: [
+      { memcmp: { offset: 0, bytes: disc.toString("base64"), encoding: "base64" } },
+      { memcmp: { offset: 8, bytes: vault.toBase58() } },
+    ],
   });
   return accounts
     .filter((a) => {

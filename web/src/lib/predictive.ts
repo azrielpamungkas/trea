@@ -59,7 +59,7 @@ export async function fetchOnChainClockSeconds(connection: Connection): Promise<
 
 export function isMarketTradeable(m: MarketAccount, now = nowSecs()): boolean {
   const st = marketState(m, now);
-  return !st.resolved && !st.expired && st.lEff > 0 && st.x > 1_000_000 && st.y > 1_000_000;
+  return !st.resolved && !st.expired && st.lEff > 0 && st.x > 100_000 && st.y > 100_000;
 }
 
 /** State of a market as the program would see it at `now` (after accrual). */

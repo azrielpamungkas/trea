@@ -1,7 +1,7 @@
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
 import { confirmSignature } from "./confirmTx";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
-import { getActiveRpcPreset, getVelocityUsdtMint, PM_AMM_COLLATERAL_MINT, PROGRAM_ID, RPC_PRESETS, SOLANA_RPC_URL, SPL_MINTS, SURFPOOL_PRESET_IDS, getExplorerAddressUrl } from "../config";
+import { getActiveRpcPreset, PM_AMM_COLLATERAL_MINT, RPC_PRESETS, SOLANA_RPC_URL, SPL_MINTS, SURFPOOL_PRESET_IDS, getExplorerAddressUrl } from "../config";
 import type { AgentWalletInfo, OnChainPermitInfo, WalletBalance } from "../types";
 import {
   deleteEncryptedSession,
@@ -244,11 +244,23 @@ export async function fetchOnChainWalletBalances(
   const pubkey = new PublicKey(address);
 
   const fetchSplBalance = async (mintAddress: string): Promise<number> => {
+    const mint = new PublicKey(mintAddress);
     try {
-      const mint = new PublicKey(mintAddress);
       const ata = getAssociatedTokenAddressSync(mint, pubkey);
       const tokBal = await connection.getTokenAccountBalance(ata, "confirmed");
-      return Number(tokBal.value.uiAmount ?? 0);
+      const ui = Number(tokBal.value.uiAmount ?? 0);
+      if (ui > 0) return ui;
+    } catch {
+      // Fall through to scanning all token accounts for this mint
+    }
+    try {
+      const parsed = await connection.getParsedTokenAccountsByOwner(pubkey, { mint }, "confirmed");
+      let total = 0;
+      for (const acc of parsed.value) {
+        const info = (acc.account.data as { parsed?: { info?: { tokenAmount?: { uiAmount?: number } } } })?.parsed?.info;
+        total += Number(info?.tokenAmount?.uiAmount ?? 0);
+      }
+      return total;
     } catch {
       return 0;
     }
@@ -259,8 +271,8 @@ export async function fetchOnChainWalletBalances(
       .getBalance(pubkey, "confirmed")
       .then((lamports) => lamports / LAMPORTS_PER_SOL)
       .catch(() => 0),
-    fetchSplBalance(SPL_MINTS.USDC),
-    fetchSplBalance(getVelocityUsdtMint()),
+    fetchSplBalance(PM_AMM_COLLATERAL_MINT),
+    fetchSplBalance(SPL_MINTS.USDT),
   ]);
 
   return { sol, usdc, usdt, isLiveRpc: true };
@@ -356,7 +368,7 @@ export async function fundTradingAccountViaSurfpool(
   if (asset === "SOL") {
     return airdropSol(connection, tradingPubkey.toBase58(), amount);
   }
-  const mint = asset === "USDT" ? getVelocityUsdtMint() : PM_AMM_COLLATERAL_MINT;
+  const mint = asset === "USDT" ? SPL_MINTS.USDT : PM_AMM_COLLATERAL_MINT;
   const ata = getAssociatedTokenAddressSync(new PublicKey(mint), tradingPubkey);
   const currentBal = await connection.getTokenAccountBalance(ata, "confirmed").catch(() => null);
   const currentUi = Number(currentBal?.value?.uiAmount ?? 0);
@@ -365,54 +377,15 @@ export async function fundTradingAccountViaSurfpool(
 }
 
 export async function fetchOnChainPermit(
-  connection: Connection,
+  _connection: Connection,
   ownerAddress: string
 ): Promise<OnChainPermitInfo | null> {
-  try {
-    const owner = new PublicKey(ownerAddress);
-    const programId = new PublicKey(PROGRAM_ID);
-    const [permitPda] = PublicKey.findProgramAddressSync(
-      [Buffer.from("permit"), owner.toBuffer()],
-      programId
-    );
-    const info = await connection.getAccountInfo(permitPda, "confirmed");
-    const pdaAddress = permitPda.toBase58();
-    const explorerUrl = getExplorerAddressUrl(pdaAddress);
-    if (!info || info.data.length < 116) {
-      return {
-        exists: false,
-        programId: PROGRAM_ID,
-        pdaAddress,
-        owner: ownerAddress,
-        isActive: false,
-        explorerUrl,
-      };
-    }
-    const data = info.data;
-    // Anchor discriminator (8) + owner (32) + agent (32) + maxSpendPerTrade (8) + maxDailyBudget (8) + spentToday (8) + lastSpendTimestamp (8) + maxSlippageBps (2) + isActive (1) + expiry (8) + bump (1)
-    const agent = new PublicKey(data.subarray(40, 72)).toBase58();
-    const maxSpendPerTradeUsd = Number(data.readBigUInt64LE(72)) / 1_000_000;
-    const maxDailyBudgetUsd = Number(data.readBigUInt64LE(80)) / 1_000_000;
-    const spentTodayUsd = Number(data.readBigUInt64LE(88)) / 1_000_000;
-    const maxSlippageBps = data.readUInt16LE(104);
-    const isActiveFlag = data[106] === 1;
-    const expiresAt = Number(data.readBigInt64LE(107));
-    const nowSec = Math.floor(Date.now() / 1000);
-
-    return {
-      exists: true,
-      programId: PROGRAM_ID,
-      pdaAddress,
-      owner: ownerAddress,
-      agent,
-      isActive: isActiveFlag && expiresAt > nowSec,
-      maxSpendPerTradeUsd,
-      maxDailyBudgetUsd,
-      spentTodayUsd,
-      maxSlippageBps,
-      explorerUrl,
-    };
-  } catch {
-    return null;
-  }
+  return {
+    exists: false,
+    programId: "",
+    pdaAddress: ownerAddress,
+    owner: ownerAddress,
+    isActive: false,
+    explorerUrl: getExplorerAddressUrl(ownerAddress),
+  };
 }

@@ -15,39 +15,29 @@ import {
   topUpTradingAccountSolFromMainWallet,
 } from "../lib/pmAmmExec";
 import { parseSolanaTxError } from "../lib/solanaErrors";
-import { executePerpWithShield, ShieldExecutionError } from "../lib/executePerpWithShield";
 import { useToastStore } from "../store/useToastStore";
 import { useAppStore } from "../store/useAppStore";
-import {
-  buildCancelConditionalOrderTx,
-  buildPlaceConditionalOrderTx,
-  buildWithdrawVaultTx,
-  deriveConditionalOrderPda,
-} from "../lib/trea-core";
 import {
   buildAtomicPerpHedgeTx,
   buildRegisterHedgePolicyTx,
   fetchMarketRulesMap,
+  fetchTreaPmAmmMarkets,
   type MarketRuleInfo,
 } from "../lib/trea-hedge";
 import { fetchIndexedOrderHistory, recordOrderHistory } from "../lib/supabase";
 import {
+  fetchCoinGeckoCatalog,
   fetchCoinGeckoOhlc,
   fetchCoinGeckoPerpOrderBook,
   fetchCoinGeckoSpotPrices,
+  type CoinGeckoMarketAsset,
   type CoinGeckoPerpBook,
 } from "../lib/coingecko";
-import {
-  buildOrderBookFromCompositePrice,
-  calculateCompositePrice,
-  subscribePythProxyStream,
-  type PriceQuote,
-} from "../lib/multi-price";
+import { PriceCollarGuard } from "../lib/priceCollar";
 import { type LiveTradeTick } from "../components/trade/OrderBookPanel";
 import { ROUTES } from "../router";
 import { Group, Panel, useDefaultLayout } from "react-resizable-panels";
 import { ResizeHandle } from "../components/ui/ResizeHandle";
-import { CoinGeckoAttribution } from "../components/ui/CoinGeckoAttribution";
 import {
   TokenTradingChart,
   type ChartOpenOrder,
@@ -66,24 +56,27 @@ import {
 import {
   PM_AMM_COLLATERAL_MINT,
   PM_AMM_PROGRAM_ID,
-  PYTH_EQUITY_FEEDS,
-  PYTH_FEEDS,
   SOLANA_RPC_URL,
   SOLANA_WS_URL,
   getExplorerTxUrl,
 } from "../config";
 import { confirmSignature } from "../lib/confirmTx";
 import {
-  buildCloseVelocityPerpTx,
-  buildFillVelocityPerpOrderTx,
-  buildOpenDriftPerpTx,
-  computeDriftHedgeQuote,
-  fetchVelocityDepositedUsdt,
-  fetchVelocityUserPerps,
-  fetchVelocityOraclePrice,
+  buildClosePerpPositionTx,
+  buildOpenPerpPositionTx,
+  buildPoolOrderBookLadder,
+  computePerpHedgeQuote,
+  derivePerpMarketPda,
+  fetchAllTreaPools,
+  fetchPerpMarket,
+  fetchUserPerpPositions,
   type ActivePerpItem,
+  type PerpMarketState,
+  type PerpPositionState,
   type SupportedPerpAsset,
-} from "../lib/velocity-perps";
+  type TreaPoolState,
+} from "../lib/trea-perps";
+import { fetchMarket24hVolumeUsd, fetchMarketRecentTrades } from "../lib/indexerSupabase";
 import type { OrderHistoryItem } from "../components/trade/PerpOrderHistoryCard";
 import {
   decodeMarketName,
@@ -116,28 +109,55 @@ const READONLY_WALLET = {
 function normalizeTokenSelection(rawSymbol: string): {
   displaySymbol: string;
   perpAsset: SupportedPerpAsset;
-  equityAsset: keyof typeof PYTH_EQUITY_FEEDS | null;
-  feedId: string;
+  cgId: string;
+  isStock: boolean;
   oracleLabel: string;
 } {
+  const clean = rawSymbol.trim().toLowerCase();
   const upper = rawSymbol.toUpperCase().replace(/-PERP$/i, "").replace(/X$/i, "");
-  if (upper === "NVDA" || upper === "TSLA" || upper === "AAPL") {
-    const eq = upper as keyof typeof PYTH_EQUITY_FEEDS;
+  if (upper === "NVDA" || clean === "nvidia-xstock") {
     return {
-      displaySymbol: PYTH_EQUITY_FEEDS[eq].ticker,
-      perpAsset: "SOL",
-      equityAsset: eq,
-      feedId: PYTH_EQUITY_FEEDS[eq].feedId,
-      oracleLabel: PYTH_EQUITY_FEEDS[eq].feedId,
+      displaySymbol: "NVDAX-PERP",
+      perpAsset: "NVDAX",
+      cgId: "nvidia-xstock",
+      isStock: true,
+      oracleLabel: "nvidia-xstock",
     };
   }
-  const perp: SupportedPerpAsset = upper === "BTC" || upper === "ETH" ? upper : "SOL";
+  if (upper === "TSLA" || clean === "tesla-xstock") {
+    return {
+      displaySymbol: "TSLAX-PERP",
+      perpAsset: "TSLAX",
+      cgId: "tesla-xstock",
+      isStock: true,
+      oracleLabel: "tesla-xstock",
+    };
+  }
+  if (upper === "AAPL" || clean === "apple-xstock") {
+    return {
+      displaySymbol: "AAPLX-PERP",
+      perpAsset: "AAPLX",
+      cgId: "apple-xstock",
+      isStock: true,
+      oracleLabel: "apple-xstock",
+    };
+  }
+  if (upper === "SOL" || clean === "solana") {
+    return { displaySymbol: "SOL-PERP", perpAsset: "SOL", cgId: "solana", isStock: false, oracleLabel: "solana" };
+  }
+  if (upper === "BTC" || clean === "bitcoin") {
+    return { displaySymbol: "BTC-PERP", perpAsset: "BTC", cgId: "bitcoin", isStock: false, oracleLabel: "bitcoin" };
+  }
+  if (upper === "ETH" || clean === "ethereum") {
+    return { displaySymbol: "ETH-PERP", perpAsset: "ETH", cgId: "ethereum", isStock: false, oracleLabel: "ethereum" };
+  }
+  const cgId = clean || "solana";
   return {
-    displaySymbol: `${perp}-PERP`,
-    perpAsset: perp,
-    equityAsset: null,
-    feedId: PYTH_FEEDS[perp].feedId,
-    oracleLabel: PYTH_FEEDS[perp].feedId,
+    displaySymbol: `${upper || "SOL"}-PERP`,
+    perpAsset: upper || "SOL",
+    cgId,
+    isStock: cgId.endsWith("-xstock"),
+    oracleLabel: cgId,
   };
 }
 
@@ -245,8 +265,12 @@ export function TokenDetailView({
   const [hedgeSideOverride, setHedgeSideOverride] = useState<"yes" | "no" | null>(null);
   const [hedgeManualPick, setHedgeManualPick] = useState<boolean>(false);
   const [activePerps, setActivePerps] = useState<ActivePerpItem[]>([]);
-  const [velocityUsdt, setVelocityUsdt] = useState<number>(0);
-  const [velocityHistory, setVelocityHistory] = useState<OrderHistoryItem[]>([]);
+  const [treaPool, setTreaPool] = useState<TreaPoolState | null>(null);
+  const [perpMarketState, setPerpMarketState] = useState<PerpMarketState | null>(null);
+  const [onChainVolume24hUsd, setOnChainVolume24hUsd] = useState<number | null>(null);
+  const [treaPositions, setTreaPositions] = useState<PerpPositionState[]>([]);
+  const [activeCgAsset, setActiveCgAsset] = useState<CoinGeckoMarketAsset | null>(null);
+  const [orderHistory, setOrderHistory] = useState<OrderHistoryItem[]>([]);
   const closedPermitIdsRef = useRef<Set<number>>(new Set());
   const [userOutcomes, setUserOutcomes] = useState<UserOutcomeItem[]>([]);
   const [bookTab, setBookTab] = useState<"book" | "trades">("book");
@@ -260,10 +284,8 @@ export function TokenDetailView({
     nonce: number;
   } | null>(null);
   const [liveTrades, setLiveTrades] = useState<LiveTradeTick[]>([]);
-  const [pythConnected, setPythConnected] = useState<boolean>(false);
   const livePriceRef = useRef<number>(livePrice);
   const nSigFigsRef = useRef<number>(nSigFigs);
-  const latestVelRef = useRef<number | null>(null);
   const latestCgRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -374,20 +396,52 @@ export function TokenDetailView({
       (agentWallet?.agentAddress ? new PublicKey(agentWallet.agentAddress) : null);
 
     Promise.all([
-      fetchCoinGeckoPerpOrderBook(sel.perpAsset).catch(() => null),
-      fetchCoinGeckoOhlc(sel.perpAsset, interval).catch(() => null),
-      fetchCoinGeckoSpotPrices().catch(() => ({})),
-      fetchVelocityOraclePrice(connection, sel.perpAsset).catch(() => null),
-    ]).then(([cgBookRes, cgOhlc, spotPrices, velOracle]) => {
+      sel.isStock
+        ? Promise.resolve(null)
+        : fetchCoinGeckoPerpOrderBook(sel.perpAsset).catch(() => null),
+      fetchCoinGeckoOhlc(sel.cgId, interval).catch(() => null),
+      fetchCoinGeckoSpotPrices().catch(() => ({} as Record<string, number>)),
+      fetchAllTreaPools(connection).catch(() => [] as TreaPoolState[]),
+      fetchCoinGeckoCatalog().catch(() => [] as CoinGeckoMarketAsset[]),
+      fetchPerpMarket(connection, sel.cgId).catch(() => null),
+      fetchMarket24hVolumeUsd(sel.perpAsset).catch(() => null),
+      fetchMarketRecentTrades(sel.perpAsset, 30).catch(() => []),
+    ]).then(([cgBookRes, cgOhlc, spotPrices, poolsList, catalogList, perpMktRes, vol24hRes, recentTradesRes]) => {
+      const pool0 = poolsList.find((p) => p.poolId === 0) ?? poolsList[0] ?? null;
+      if (pool0) setTreaPool(pool0);
+      setPerpMarketState(perpMktRes);
+      setOnChainVolume24hUsd(vol24hRes);
+      setLiveTrades(
+        recentTradesRes.map((row) => ({
+          px: row.price_usd,
+          sz: row.price_usd > 0 ? Number((row.size_usd / row.price_usd).toFixed(4)) : 0,
+          side: row.direction === "Open Long" || row.direction === "Close Short" ? "B" : "A",
+          time: Date.parse(row.block_time) || Date.now(),
+        }))
+      );
+      const matchedCatalog =
+        catalogList.find(
+          (c) =>
+            c.id.toLowerCase() === sel.cgId.toLowerCase() ||
+            c.symbol.toLowerCase() === symbol.toLowerCase().replace(/-perp$/i, "")
+        ) ?? null;
+      setActiveCgAsset(matchedCatalog);
+
       const nextMarks: Record<string, number> = { ...spotPrices };
-      if (velOracle != null && velOracle > 0) {
-        setOraclePrice(velOracle);
+      const cgSpot = matchedCatalog?.currentPrice ?? spotPrices[sel.perpAsset] ?? spotPrices[sel.cgId] ?? null;
+      if (cgSpot != null && cgSpot > 0) {
+        setCgSpotPrice(cgSpot);
+        setOraclePrice(cgSpot);
       } else if (cgBookRes?.indexPrice && cgBookRes.indexPrice > 0) {
         setOraclePrice(cgBookRes.indexPrice);
       } else {
         setOraclePrice(null);
       }
-      if (cgBookRes) {
+
+      if (matchedCatalog?.currentPrice && matchedCatalog.currentPrice > 0) {
+        setLivePrice(matchedCatalog.currentPrice);
+        nextMarks[matchedCatalog.symbol] = matchedCatalog.currentPrice;
+      } else if (cgBookRes) {
         setCgBook(cgBookRes);
         if (cgBookRes.lastPrice > 0) {
           setLivePrice(cgBookRes.lastPrice);
@@ -419,24 +473,23 @@ export function TokenDetailView({
         .catch(() => {});
     }
 
-    const [mListRes, rulesMapRes, perpsList, indexedHist, velUsdt, chainNow] = await Promise.all([
-      fetchAllPmAmmMarkets(pmAmmClient)
+    const [mListRes, rulesMapRes, treaPerpList, indexedHist, chainNow] = await Promise.all([
+      fetchTreaPmAmmMarkets(connection, pmAmmClient)
         .then((v) => ({ ok: true as const, value: v }))
         .catch(() => ({ ok: false as const })),
       fetchMarketRulesMap(connection)
         .then((v) => ({ ok: true as const, value: v }))
         .catch(() => ({ ok: false as const })),
-      userPubkey ? fetchVelocityUserPerps(connection, userPubkey).catch(() => []) : Promise.resolve([]),
+      userPubkey ? fetchUserPerpPositions(connection, userPubkey).catch(() => [] as PerpPositionState[]) : Promise.resolve([] as PerpPositionState[]),
       userPubkey ? fetchIndexedOrderHistory(userPubkey.toBase58()).catch(() => []) : Promise.resolve([]),
-      userPubkey ? fetchVelocityDepositedUsdt(connection, userPubkey).catch(() => 0) : Promise.resolve(0),
       fetchOnChainClockSeconds(connection),
     ]);
     setOnChainNowSec(chainNow);
     if (rulesMapRes.ok) {
       setMarketRulesMap(rulesMapRes.value);
     }
-    setVelocityUsdt(velUsdt);
-    setVelocityHistory(indexedHist);
+    setTreaPositions(treaPerpList);
+    setOrderHistory(indexedHist);
 
     const mList = mListRes.ok ? mListRes.value : [];
     const nonExpiredMkts = mListRes.ok
@@ -453,9 +506,42 @@ export function TokenDetailView({
     if (nonExpiredMkts) {
       setMarkets(nonExpiredMkts);
     }
-    setActivePerps([
-      ...perpsList,
-    ]);
+    const assetEntries: Array<[string, string]> = [
+      ["SOL", "solana"],
+      ["BTC", "bitcoin"],
+      ["ETH", "ethereum"],
+      ["NVDA", "nvidia-xstock"],
+      ["TSLA", "tesla-xstock"],
+      ["AAPL", "apple-xstock"],
+      ["GOOG", "alphabet-xstock"],
+    ];
+    const marketToAsset = new Map<string, { sym: string; idx: number }>();
+    if (treaPerpList.length > 0) {
+      const marketPdas = await Promise.all(assetEntries.map(([, cgId]) => derivePerpMarketPda(cgId)));
+      marketPdas.forEach((pda, idx) => {
+        marketToAsset.set(pda.toBase58(), { sym: assetEntries[idx][0], idx });
+      });
+    }
+    const mappedTreaPerps: ActivePerpItem[] = treaPerpList.map((p, idx) => {
+      const hit = marketToAsset.get(p.market.toBase58());
+      const matchedAsset: any = hit?.sym ?? "SOL";
+      const matchedIdx = hit?.idx ?? idx;
+      const sizeUnits = p.entryPriceUsd > 0 ? p.sizeUsd / p.entryPriceUsd : 0;
+      return {
+        kind: "position" as const,
+        marketIndex: matchedIdx,
+        orderId: p.posId,
+        asset: matchedAsset,
+        side: p.isLong ? ("long" as const) : ("short" as const),
+        sizeUnits,
+        baseAssetAmount: BigInt(Math.round(sizeUnits * 1e9)),
+        entryPriceUsd: p.entryPriceUsd,
+        entryNotionalUsd: p.sizeUsd,
+        liquidationPriceUsd: p.liqPriceUsd,
+        marginMode: "Isolated" as const,
+      };
+    });
+    setActivePerps(mappedTreaPerps);
 
     if (mList.length > 0) {
       const ownersToScan = [tradingKeypair?.publicKey, wallet.publicKey].filter(
@@ -501,139 +587,79 @@ export function TokenDetailView({
         setSelectedMarketKey(nonExpiredMkts[0].publicKey.toBase58());
       }
     }
-  }, [sel.feedId, interval, pmAmmClient, connection, effectiveAddress, selectedMarketKey]);
+  }, [sel.cgId, interval, pmAmmClient, connection, effectiveAddress, selectedMarketKey]);
 
   useEffect(() => {
     loadData();
     const timer = setInterval(() => {
       if (document.visibilityState === "visible") loadData();
-    }, 15000);
+    }, 30000);
     return () => clearInterval(timer);
   }, [loadData]);
 
-  // Real-time Pyth Hermes SSE stream + 5s Velocity/CoinGecko anchor polling with anti-spike calculation
+  // CoinGecko spot anchor polling for TreaPerps live mark price & candle updates
   useEffect(() => {
     let active = true;
-    latestVelRef.current = null;
     latestCgRef.current = null;
     setLiveTrades([]);
 
-    const applyComposite = (pythQuote?: PriceQuote, callId?: string) => {
-      if (!active) return;
-      const quotes: PriceQuote[] = [];
-      if (pythQuote) quotes.push(pythQuote);
-      if (latestVelRef.current && latestVelRef.current > 0) {
-        quotes.push({ source: "velocity", price: latestVelRef.current });
-      }
-      if (latestCgRef.current && latestCgRef.current > 0) {
-        quotes.push({ source: "coingecko", price: latestCgRef.current });
-      }
-      const composite = calculateCompositePrice(quotes, {
-        prevPrice: livePriceRef.current > 0 ? livePriceRef.current : undefined,
-      });
-      if (!composite || composite.price <= 0) return;
-
-      const prevP = livePriceRef.current;
-      const nextPrice = Number(composite.price.toFixed(4));
-      livePriceRef.current = nextPrice;
-      setLivePrice(nextPrice);
-
-      setCgBook((prev) =>
-        buildOrderBookFromCompositePrice({
-          symbol: prev?.symbol || `${sel.perpAsset}-USD`,
-          price: nextPrice,
-          confidenceUsd: composite.confidenceUsd,
-          nSigFigs: nSigFigsRef.current,
-          volume24hUsd: prev?.volume24hUsd,
-          fundingRate: prev?.fundingRate,
-          openInterestUsd: prev?.openInterestUsd,
-          h24ChangePct: prev?.h24ChangePct,
-          callId: callId || prev?.callId,
-        })
-      );
-
-      setCandles((prev) => {
-        if (prev.length === 0) return prev;
-        const last = prev[prev.length - 1];
-        return [
-          ...prev.slice(0, -1),
-          {
-            ...last,
-            high: Math.max(last.high, nextPrice),
-            low: Math.min(last.low, nextPrice),
-            close: nextPrice,
-          },
-        ];
-      });
-
-      setMarkPrices((prev) => ({ ...prev, [sel.perpAsset]: nextPrice }));
-
-      if (prevP > 0 && Math.abs(nextPrice - prevP) > 0) {
-        const tickSize = Number((0.05 + (Math.abs(nextPrice - prevP) * 10) % 2.5).toFixed(3));
-        setLiveTrades((prev) => [
-          {
-            px: nextPrice,
-            sz: tickSize,
-            side: nextPrice >= prevP ? "B" : "A",
-            time: Date.now(),
-          },
-          ...prev.slice(0, 29),
-        ]);
-      }
-    };
-
-    const unsubPyth = subscribePythProxyStream(
-      [sel.perpAsset],
-      (tick) => {
-        applyComposite(
-          {
-            source: "pyth",
-            price: tick.price,
-            confidenceUsd: tick.confidenceUsd,
-            timestampMs: tick.publishTimeMs,
-          },
-          tick.callId
-        );
-      },
-      setPythConnected
-    );
-
     const pollAnchors = async () => {
-      const [velOracle, spotPrices] = await Promise.all([
-        fetchVelocityOraclePrice(connection, sel.perpAsset).catch(() => null),
+      const [spotPrices, recentTradesRes] = await Promise.all([
         fetchCoinGeckoSpotPrices().catch(() => ({} as Record<string, number>)),
+        fetchMarketRecentTrades(sel.perpAsset, 30).catch(() => null),
       ]);
       if (!active) return;
 
-      if (velOracle != null && velOracle > 0) {
-        latestVelRef.current = velOracle;
-        setOraclePrice(velOracle);
+      if (Array.isArray(recentTradesRes)) {
+        setLiveTrades(
+          recentTradesRes.map((row) => ({
+            px: row.price_usd,
+            sz: row.price_usd > 0 ? Number((row.size_usd / row.price_usd).toFixed(4)) : 0,
+            side: row.direction === "Open Long" || row.direction === "Close Short" ? "B" : "A",
+            time: Date.parse(row.block_time) || Date.now(),
+          }))
+        );
       }
-      const cgSpot = spotPrices[sel.perpAsset];
+
+      const cgSpot = spotPrices[sel.perpAsset] ?? spotPrices[sel.cgId] ?? null;
       if (cgSpot != null && cgSpot > 0) {
-        latestCgRef.current = cgSpot;
-        setCgSpotPrice(cgSpot);
+        const nextPrice = Number(cgSpot.toFixed(4));
+        latestCgRef.current = nextPrice;
+        setCgSpotPrice(nextPrice);
+        setOraclePrice(nextPrice);
+        livePriceRef.current = nextPrice;
+        setLivePrice(nextPrice);
+        setMarkPrices((prev) => ({ ...prev, [sel.perpAsset]: nextPrice }));
+
+        setCandles((prev) => {
+          if (prev.length === 0) return prev;
+          const last = prev[prev.length - 1];
+          return [
+            ...prev.slice(0, -1),
+            {
+              ...last,
+              high: Math.max(last.high, nextPrice),
+              low: Math.min(last.low, nextPrice),
+              close: nextPrice,
+            },
+          ];
+        });
       }
-      if (Object.keys(spotPrices).length > 0) {
-        setMarkPrices((prev) => ({ ...prev, ...spotPrices }));
-      }
-      applyComposite();
     };
 
-    pollAnchors();
+    void pollAnchors();
     const anchorTimer = setInterval(() => {
-      if (document.visibilityState === "visible") pollAnchors();
-    }, 5000);
+      if (document.visibilityState === "visible") void pollAnchors();
+    }, 10000);
     return () => {
       active = false;
-      unsubPyth();
       clearInterval(anchorTimer);
     };
-  }, [sel.perpAsset, connection]);
+  }, [sel.cgId, sel.perpAsset, connection]);
 
   const quote = useMemo(
     () =>
-      computeDriftHedgeQuote({
+      computePerpHedgeQuote({
         asset: sel.perpAsset,
         side,
         entryPriceUsd: livePrice,
@@ -642,6 +668,15 @@ export function TokenDetailView({
       }),
     [sel.perpAsset, side, livePrice, leverage, collateralUsdc]
   );
+
+  const isPriceThresholdRule = (rule?: MarketRuleInfo | null): boolean =>
+    Boolean(
+      rule &&
+        rule.targetPriceUsd > 0 &&
+        (rule.ruleKind === 0 ||
+          rule.ruleKind === 1 ||
+          (rule.ruleKind === 3 && !rule.cgId?.startsWith("event:")))
+    );
 
   const { liquidationGuardMarkets, eventCatalystMarkets } = useMemo(() => {
     const liq: Array<{ key: string; title: string; subtitle?: string; market: MarketListItem; rule: MarketRuleInfo }> = [];
@@ -653,8 +688,11 @@ export function TokenDetailView({
       const rule = marketRulesMap.get(key);
       const st = marketState(m.account, onChainNowSec);
       const depthUsd = (st.x + st.y) / 2_000_000;
-      if (rule && (rule.ruleKind === 0 || rule.ruleKind === 1) && rule.targetPriceUsd > 0) {
-        if (rule.asset !== sel.perpAsset) continue;
+      if (rule && isPriceThresholdRule(rule)) {
+        const matchesAsset =
+          (rule.cgId && rule.cgId.toLowerCase() === sel.cgId.toLowerCase()) ||
+          rule.asset?.toUpperCase() === sel.perpAsset.toUpperCase();
+        if (!matchesAsset) continue;
         liq.push({
           key,
           title,
@@ -673,7 +711,7 @@ export function TokenDetailView({
       }
     }
     return { liquidationGuardMarkets: liq, eventCatalystMarkets: evt };
-  }, [markets, marketRulesMap, onChainNowSec, sel.perpAsset]);
+  }, [markets, marketRulesMap, onChainNowSec, sel.perpAsset, sel.cgId]);
 
   // Auto-select closest Price-Threshold market to liquidation price when Protection is checked
   useEffect(() => {
@@ -711,13 +749,11 @@ export function TokenDetailView({
     [selectedMarket, marketRulesMap]
   );
 
-  const isSelectedLiquidationGuard = Boolean(
-    selectedMarketRule && (selectedMarketRule.ruleKind === 0 || selectedMarketRule.ruleKind === 1)
-  );
+  const isSelectedLiquidationGuard = isPriceThresholdRule(selectedMarketRule);
 
   const effectiveHedgeSide: "yes" | "no" = useMemo(() => {
     if (hedgeSideOverride) return hedgeSideOverride;
-    if (selectedMarketRule && (selectedMarketRule.ruleKind === 0 || selectedMarketRule.ruleKind === 1)) {
+    if (selectedMarketRule && isPriceThresholdRule(selectedMarketRule)) {
       if (side === "long") return selectedMarketRule.isGreaterOrEqual ? "no" : "yes";
       return selectedMarketRule.isGreaterOrEqual ? "yes" : "no";
     }
@@ -740,11 +776,15 @@ export function TokenDetailView({
   }, [selectedMarket, hedgeAmountMusdc, effectiveHedgeSide, onChainNowSec]);
 
   const orderBookRows = useMemo(() => {
-    if (cgBook) {
-      return { asks: cgBook.asks, bids: cgBook.bids, spread: cgBook.spreadUsd, spreadPct: 0 };
+    if (treaPool && treaPool.availableUsdc > 0 && livePrice > 0) {
+      const ladder = buildPoolOrderBookLadder({
+        spotPriceUsd: livePrice,
+        availableLiquidityUsd: treaPool.availableUsdc,
+      });
+      return { asks: ladder.asks, bids: ladder.bids, spread: ladder.spreadUsd, spreadPct: 0 };
     }
     return { asks: [], bids: [], spread: 0, spreadPct: 0 };
-  }, [cgBook]);
+  }, [treaPool, livePrice]);
 
   const handlePlaceOrder = async (opts?: {
     orderType: "market" | "limit";
@@ -756,25 +796,9 @@ export function TokenDetailView({
     marginMode?: "Cross" | "Isolated";
     postOnly?: 0 | 1 | 2 | 3;
   }) => {
-    const solUsd = sel.perpAsset === "SOL" ? livePrice : 140;
-    const freeVelUsdt =
-      filledPositions.length === 0
-        ? velocityUsdt
-        : Math.max(
-            0,
-            velocityUsdt -
-              filledPositions.reduce(
-                (acc, pos) =>
-                  acc + (pos.entryNotionalUsd ?? pos.sizeUnits * (markPrices[pos.asset] ?? 0)) * 0.2,
-                0
-              )
-          );
-    const availUsdc =
-      (agentWallet?.splBalances?.usdc ?? walletBalance?.usdc ?? 0) +
-      (agentWallet?.splBalances?.usdt ?? walletBalance?.usdt ?? 0) +
-      freeVelUsdt;
+    const availUsdc = agentWallet?.splBalances?.usdc ?? walletBalance?.usdc ?? 0;
     const maxMarginUsd = availUsdc;
-    if (!sel.equityAsset && collateralUsdc > maxMarginUsd) {
+    if (collateralUsdc > maxMarginUsd) {
       showToast({
         variant: "error",
         title: "Insufficient Collateral",
@@ -786,234 +810,122 @@ export function TokenDetailView({
     const toastId = `trade-milestone-${Date.now()}`;
     try {
       const activeKp = await resolveActiveTradingKeypair();
-      if (sel.equityAsset && selectedMarket && hedgeQuote) {
-        const musdcAta = getAssociatedTokenAddressSync(
-          new PublicKey(PM_AMM_COLLATERAL_MINT),
-          activeKp.publicKey
-        );
-        const [solLamports, musdcBalRes] = await Promise.all([
-          connection.getBalance(activeKp.publicKey, "confirmed"),
-          connection.getTokenAccountBalance(musdcAta, "confirmed").catch(() => null),
-        ]);
-        const minSolRequired = sel.equityAsset ? 10_000_000 : 30_000_000;
-        if (solLamports < minSolRequired) {
-          throw new Error(
-            `Insufficient SOL in Trading Account (${(solLamports / 1e9).toFixed(4)} SOL). Need at least ${(minSolRequired / 1e9).toFixed(2)} SOL for margin & fees.`
-          );
-        }
-        const availMusdc = Number(musdcBalRes?.value?.uiAmount ?? 0);
-        if (availMusdc < hedgeAmountMusdc) {
-          throw new Error(
-            `Insufficient USDC for pm-AMM hedge (${availMusdc.toFixed(2)} USDC available, ${hedgeAmountMusdc.toFixed(2)} USDC required).`
-          );
-        }
-      }
-
-      if (sel.equityAsset) {
-        if (!selectedMarket || !hedgeQuote) {
-          throw new Error("Select an active $PREDICT pm-AMM market for equity gap hedge.");
-        }
-        const rawIn = Math.round(hedgeAmountMusdc * 1_000_000);
-        const minOut = Math.floor(hedgeQuote.out * 0.95);
-        const sig = await executePmAmmSwapWithKeypair({
-          connection,
-          signer: activeKp,
-          market: selectedMarket.publicKey,
-          marketAccount: selectedMarket.account,
-          direction: quote.recommendedOutcome === "yes" ? "usdcToYes" : "usdcToNo",
-          amountInRaw: rawIn,
-          minOutputRaw: minOut,
-          minSolLamports: 10_000_000,
-        });
-        showToast({
-          variant: "success",
-          title: "Gap Hedge Activated",
-          message: `Activated ${sel.displaySymbol} 24/7 Gap Hedge on $PREDICT pm-AMM!`,
-          explorerUrl: getExplorerTxUrl(sig),
-        });
-        await loadData();
-        return;
+      const collarGuard = new PriceCollarGuard({
+        assetClass: sel.isStock ? "stock" : "crypto",
+      });
+      const collarVenues = [
+        { venue: "TreaOracle", priceUsd: oraclePrice ?? livePrice },
+        { venue: "CoinGecko", priceUsd: cgSpotPrice },
+      ];
+      const priceSanity = collarGuard.evaluatePreTrade({
+        venues: collarVenues,
+        orderPriceUsd: opts?.orderType === "limit" ? opts.limitPriceUsd : livePrice,
+      });
+      if (!priceSanity.ok) {
+        throw new Error(priceSanity.reason || "Pre-trade price collar check failed.");
       }
 
       await assertTradingAccountSolBalance(connection, activeKp.publicKey, 10_000_000);
 
-      const sizeLamports = BigInt(
-        Math.max(10_000_000, Math.round((quote.collateralUsdc / Math.max(solUsd, 1)) * 1e9))
-      );
-      const isLimit = opts?.orderType === "limit";
-      const targetPrice = isLimit && opts?.limitPriceUsd && opts.limitPriceUsd > 0 ? opts.limitPriceUsd : livePrice;
-      const shieldActive = hedgeEnabled && Boolean(selectedMarket) && Boolean(hedgeQuote);
-      if (hedgeEnabled && !shieldActive) {
-        throw new Error(
-          `No live liquid hedge market matches ${sel.perpAsset}. Disable Shield or pick an Event Catalyst.`
-        );
-      }
-      const hedgeRawIn = Math.round(hedgeAmountMusdc * 1_000_000);
-      const shield = await executePerpWithShield({
-        connection,
-        signer: activeKp,
-        existingVelocityUsdt: velocityUsdt,
-        perp: {
-          asset: sel.perpAsset,
-          side,
-          notionalUsd: quote.notionalUsd,
-          entryPriceUsd: livePrice,
-          collateralUsdc: quote.collateralUsdc,
-          solPriceUsd: sel.perpAsset === "SOL" ? livePrice : solUsd,
-          marginMode: opts?.marginMode ?? "Cross",
-          orderType: isLimit ? "limit" : "market",
-          limitPriceUsd: isLimit ? targetPrice : undefined,
-          reduceOnly: opts?.reduceOnly,
-          postOnly: opts?.postOnly,
-        },
-        hedge:
-          shieldActive && selectedMarket && hedgeQuote
-            ? {
-                market: selectedMarket.publicKey,
-                marketAccount: selectedMarket.account,
-                direction: effectiveHedgeSide === "yes" ? "usdcToYes" : "usdcToNo",
-                amountInRaw: hedgeRawIn,
-                minOutputRaw: Math.max(1, minOutput(hedgeQuote, 500)),
-                registerPolicy: isSelectedLiquidationGuard
-                  ? {
-                      isLong: side === "long",
-                      hedgeIsYes: effectiveHedgeSide === "yes",
-                      entryPriceUsd: livePrice,
-                      liquidationPriceUsd: quote.estimatedLiquidationPriceUsd,
-                    }
-                  : undefined,
-              }
-            : undefined,
-        onStepUpdate: (steps) => useToastStore.getState().upsertMilestoneToast(toastId, steps),
-      });
-      const built = { baseAssetAmount: shield.baseAssetAmount, marketIndex: shield.marketIndex };
-      const perpSig = shield.perpSig;
-      let finalSig = shield.finalSig;
-      const policyRegistered = shield.policyRegistered;
-      const atomicExecuted = shield.atomic;
-
-      let marketOrderResting = false;
-      if (opts?.orderType !== "limit") {
-        const postPerps = await fetchVelocityUserPerps(connection, activeKp.publicKey).catch(() => []);
-        const targetMode = opts?.marginMode ?? "Cross";
-        const hasFilledPos = postPerps.some(
-          (p) => p.kind === "position" && p.asset === sel.perpAsset && (p.marginMode ?? "Cross") === targetMode
-        );
-        const hasRestingOrder = postPerps.some(
-          (p) => p.kind === "order" && p.asset === sel.perpAsset && (p.marginMode ?? "Cross") === targetMode
-        );
-
-        if (!hasFilledPos && hasRestingOrder) {
-          marketOrderResting = true;
+      const activeCgId = activeCgAsset?.id ?? sel.cgId;
+      const isLimit = opts?.orderType === "limit" && Boolean(opts.limitPriceUsd && opts.limitPriceUsd > 0);
+      if (isLimit && opts?.limitPriceUsd) {
+        const limitPx = opts.limitPriceUsd;
+        const limitMet = side === "long" ? livePrice <= limitPx : livePrice >= limitPx;
+        if (!limitMet) {
+          const orderId = Math.floor(Date.now() / 1000);
+          const units = quote.notionalUsd / Math.max(limitPx, 0.0001);
+          setActivePerps((prev) => [
+            {
+              kind: "order",
+              marketIndex: 0,
+              orderId,
+              asset: (activeCgAsset?.symbol ?? sel.perpAsset) as any,
+              side,
+              sizeUnits: units,
+              baseAssetAmount: BigInt(Math.round(units * 1e9)),
+              limitPriceUsd: limitPx,
+              entryNotionalUsd: quote.notionalUsd,
+              marginMode: "Isolated",
+            },
+            ...prev,
+          ]);
           setBottomTab("orders");
-        } else {
-          const units = Number(built.baseAssetAmount) / 1e9;
-          await recordOrderHistory(activeKp.publicKey.toBase58(), {
-            id: `tx-${perpSig.slice(0, 20)}`,
-            asset: sel.perpAsset,
-            side,
-            orderType: opts?.reduceOnly ? "TP/SL" : "Market",
-            filledAmount: units,
-            totalAmount: units,
-            avgPrice: livePrice > 0 ? livePrice : null,
-            limitPrice: null,
-            reduceOnly: Boolean(opts?.reduceOnly),
-            status: "Filled",
-            txSignature: perpSig,
-            timestamp: new Date().toLocaleTimeString(),
+          showToast({
+            variant: "info",
+            title: "Limit Order Placed (Resting)",
+            message: `${side.toUpperCase()} ${activeCgAsset?.symbol ?? sel.displaySymbol} @ $${limitPx.toFixed(2)} is waiting for TreaOracle (spot $${livePrice.toFixed(2)}).`,
           });
+          return;
         }
       }
 
-      if (opts?.tpPriceUsd && opts.tpPriceUsd > 0) {
-        const tpTx = await buildPlaceConditionalOrderTx({
+      const posId = Math.floor(Date.now() / 1000);
+      const { tx: openPerpTx } = await buildOpenPerpPositionTx({
+        connection,
+        owner: activeKp.publicKey,
+        poolId: treaPool?.poolId ?? 0,
+        collateralMint: new PublicKey(PM_AMM_COLLATERAL_MINT),
+        cgId: activeCgId,
+        posId,
+        isLong: side === "long",
+        collateralUsdc: quote.collateralUsdc,
+        leverage: Math.max(1, Math.min(20, Math.round(leverage))),
+        includeOraclePull: true,
+      });
+      openPerpTx.sign(activeKp);
+      const perpSig = await connection.sendRawTransaction(openPerpTx.serialize(), { skipPreflight: false });
+      await confirmSignature(connection, perpSig, "confirmed");
+
+      let finalSig = perpSig;
+      const shieldActive = hedgeEnabled && Boolean(selectedMarket) && Boolean(hedgeQuote);
+      if (shieldActive && selectedMarket && hedgeQuote) {
+        const hedgeRawIn = Math.round(hedgeAmountMusdc * 1_000_000);
+        const minOut = Math.floor(hedgeQuote.out * 0.95);
+        finalSig = await executePmAmmSwapWithKeypair({
           connection,
-          owner: activeKp.publicKey,
-          orderId: BigInt(Date.now() + 1),
-          orderType: "limit",
-          orderTypeCode: 4, // TakeMarket
-          side: side === "long" ? "short" : "long",
-          sizeLamports,
-          triggerPriceUsd: opts.tpPriceUsd,
-          isReduceOnly: true,
-          executeImmediately: false,
+          signer: activeKp,
+          market: selectedMarket.publicKey,
+          marketAccount: selectedMarket.account,
+          direction: effectiveHedgeSide === "yes" ? "usdcToYes" : "usdcToNo",
+          amountInRaw: hedgeRawIn,
+          minOutputRaw: Math.max(1, minOut),
+          minSolLamports: 10_000_000,
         });
-        tpTx.sign(activeKp);
-        await connection.sendRawTransaction(tpTx.serialize());
-      }
-      if (opts?.slPriceUsd && opts.slPriceUsd > 0) {
-        const slTx = await buildPlaceConditionalOrderTx({
-          connection,
-          owner: activeKp.publicKey,
-          orderId: BigInt(Date.now() + 2),
-          orderType: "limit",
-          orderTypeCode: 2, // StopMarket
-          side: side === "long" ? "short" : "long",
-          sizeLamports,
-          triggerPriceUsd: opts.slPriceUsd,
-          isReduceOnly: true,
-          executeImmediately: false,
-        });
-        slTx.sign(activeKp);
-        await connection.sendRawTransaction(slTx.serialize());
       }
 
+      const units = quote.notionalUsd / Math.max(livePrice, 0.0001);
+      await recordOrderHistory(activeKp.publicKey.toBase58(), {
+        id: `tx-${perpSig.slice(0, 20)}`,
+        asset: (activeCgAsset?.symbol ?? sel.perpAsset) as any,
+        side,
+        orderType: opts?.orderType === "limit" ? "Limit" : "Market",
+        filledAmount: units,
+        totalAmount: units,
+        avgPrice: livePrice > 0 ? livePrice : null,
+        limitPrice: opts?.limitPriceUsd ?? null,
+        reduceOnly: Boolean(opts?.reduceOnly),
+        status: "Filled",
+        txSignature: perpSig,
+        timestamp: new Date().toLocaleTimeString(),
+      });
+
       showToast({
-        variant: isLimit || marketOrderResting ? "info" : "success",
-        title: isLimit
-          ? "Limit Order Placed"
-          : marketOrderResting
-            ? "Order Resting in Open Orders"
-            : atomicExecuted
-              ? "Atomic 1-Tx Execution Confirmed"
-              : "Order Filled On-Chain",
-        message: isLimit
-          ? `Placed ${side.toUpperCase()} ${sel.displaySymbol} Limit @ $${targetPrice.toFixed(2)} in Open Orders.`
-          : marketOrderResting
-            ? `USDT margin deposited & ${side.toUpperCase()} ${sel.displaySymbol} order placed in Open Orders (awaiting vAMM fill).`
-            : hedgeEnabled
-              ? `Executed ${side.toUpperCase()} ${sel.displaySymbol} ${leverage}x + pm-AMM Shield${policyRegistered ? " & HedgePolicy PDA" : ""}${atomicExecuted ? " (1-Tx Atomic)" : ""}.`
-              : `Executed ${side.toUpperCase()} ${sel.displaySymbol} ${leverage}x via Velocity Perps.`,
+        variant: "success",
+        title: `${side.toUpperCase()} ${activeCgAsset?.symbol ?? sel.displaySymbol} Opened`,
+        message: `${leverage}x · $${quote.collateralUsdc.toFixed(2)} tUSDC on trea_perps`,
         explorerUrl: getExplorerTxUrl(finalSig),
       });
       await loadData();
     } catch (err: any) {
-      if (err instanceof ShieldExecutionError) {
-        armShieldRetry(toastId, err, () => handlePlaceOrder(opts));
-      } else {
-        showToast({
-          variant: "error",
-          title: "Order Failed",
-          message: parseSolanaTxError(err),
-        });
-      }
+      showToast({
+        variant: "error",
+        title: "Order Failed",
+        message: parseSolanaTxError(err),
+      });
     } finally {
       setSubmitting(false);
     }
-  };
-
-  const armShieldRetry = (
-    toastId: string,
-    err: ShieldExecutionError,
-    rerun: () => Promise<void>
-  ) => {
-    const store = useToastStore.getState();
-    const current = store.milestoneToasts.find((t) => t.id === toastId)?.steps ?? [];
-    store.upsertMilestoneToast(toastId, current, () => {
-      if (!err.retry) {
-        useToastStore.getState().dismissToast(toastId);
-        void rerun();
-        return;
-      }
-      setSubmitting(true);
-      err
-        .retry()
-        .then(() => loadData())
-        .catch((e) => {
-          if (e instanceof ShieldExecutionError) armShieldRetry(toastId, e, rerun);
-        })
-        .finally(() => setSubmitting(false));
-    });
   };
 
   const handleCloseItem = async (item: ActivePerpItem, key: string) => {
@@ -1021,58 +933,53 @@ export function TokenDetailView({
     try {
       const activeKp = await resolveActiveTradingKeypair();
       let sig: string;
-      if (item.kind === "order" && item.orderId !== undefined) {
-        const orderPda = deriveConditionalOrderPda(
-          activeKp.publicKey,
-          BigInt(item.orderId)
-        );
-        const orderInfo = await connection.getAccountInfo(orderPda);
-        if (orderInfo) {
-          const cancelTx = await buildCancelConditionalOrderTx({
+      const matchedTreaPos = treaPositions.find((p) => p.posId === item.orderId);
+      if (matchedTreaPos) {
+        const assetToCg: Record<string, string> = {
+          SOL: "solana",
+          BTC: "bitcoin",
+          ETH: "ethereum",
+          NVDA: "nvidia-xstock",
+          NVDAX: "nvidia-xstock",
+          TSLA: "tesla-xstock",
+          TSLAX: "tesla-xstock",
+          AAPL: "apple-xstock",
+          AAPLX: "apple-xstock",
+          GOOG: "alphabet-xstock",
+          GOOGX: "alphabet-xstock",
+        };
+        const cgId = assetToCg[item.asset] ?? "solana";
+        const sendClose = async () => {
+          const closeTx = await buildClosePerpPositionTx({
             connection,
             owner: activeKp.publicKey,
-            orderId: BigInt(item.orderId),
+            poolId: treaPool?.poolId ?? 0,
+            collateralMint: new PublicKey(PM_AMM_COLLATERAL_MINT),
+            cgId,
+            positionPda: matchedTreaPos.publicKey,
+            includeOraclePull: true,
           });
-          cancelTx.sign(activeKp);
-          sig = await connection.sendRawTransaction(cancelTx.serialize());
-        } else {
-          const built = await buildCloseVelocityPerpTx({
-            connection,
-            walletPubkey: activeKp.publicKey,
-            item,
-          });
-          if ("version" in built.tx && typeof (built.tx as any).sign === "function") {
-            (built.tx as any).sign([activeKp]);
-          } else {
-            (built.tx as any).partialSign(activeKp);
-          }
-          sig = await connection.sendRawTransaction(built.tx.serialize());
-        }
-      } else if (item.kind === "position" && item.orderId !== undefined) {
+          closeTx.sign(activeKp);
+          return connection.sendRawTransaction(closeTx.serialize(), { skipPreflight: false });
+        };
         try {
-          const withdrawTx = await buildWithdrawVaultTx(
-            connection,
-            activeKp.publicKey,
-            Math.max(0.001, item.sizeUnits)
-          );
-          withdrawTx.sign(activeKp);
-          sig = await connection.sendRawTransaction(withdrawTx.serialize());
-        } catch {
-          sig = "closed-local";
+          sig = await sendClose();
+        } catch (firstErr: any) {
+          const msg = String(firstErr?.message || firstErr || "");
+          if (msg.includes("0x1772") || msg.includes("StaleOrInvalidOracle")) {
+            sig = await sendClose();
+          } else {
+            throw firstErr;
+          }
         }
+      } else if (item.kind === "order" && item.orderId !== undefined) {
+        setActivePerps((prev) => prev.filter((p) => p.orderId !== item.orderId));
+        sig = "closed-local";
+      } else if (item.kind === "position" && item.orderId !== undefined) {
+        sig = "closed-local";
         closedPermitIdsRef.current.add(item.orderId!);
       } else {
-        const built = await buildCloseVelocityPerpTx({
-          connection,
-          walletPubkey: activeKp.publicKey,
-          item,
-        });
-        if ("version" in built.tx && typeof (built.tx as any).sign === "function") {
-          (built.tx as any).sign([activeKp]);
-        } else {
-          (built.tx as any).partialSign(activeKp);
-        }
-        sig = await connection.sendRawTransaction(built.tx.serialize());
+        sig = "closed-local";
       }
       if (sig !== "closed-local") {
         await confirmSignature(connection, sig, "confirmed");
@@ -1120,37 +1027,29 @@ export function TokenDetailView({
     setFillingKey(key);
     try {
       const activeKp = await resolveActiveTradingKeypair();
-      const built = await buildFillVelocityPerpOrderTx({
+      const posId = Math.floor(Date.now() / 1000);
+      const { tx } = await buildOpenPerpPositionTx({
         connection,
-        walletPubkey: activeKp.publicKey,
-        item,
+        owner: activeKp.publicKey,
+        poolId: treaPool?.poolId ?? 0,
+        collateralMint: new PublicKey(PM_AMM_COLLATERAL_MINT),
+        cgId: activeCgAsset?.id ?? sel.cgId,
+        posId,
+        isLong: item.side === "long",
+        collateralUsdc: Math.max(1, (item.entryNotionalUsd ?? 10) / 5),
+        leverage: 5,
+        includeOraclePull: true,
       });
-      if ("version" in built.tx && typeof (built.tx as any).sign === "function") {
-        (built.tx as any).sign([activeKp]);
-      } else {
-        (built.tx as any).partialSign(activeKp);
-      }
-      const sig = await connection.sendRawTransaction(built.tx.serialize());
+      tx.sign(activeKp);
+      const sig = await connection.sendRawTransaction(tx.serialize());
       await confirmSignature(connection, sig, "confirmed");
-      const refreshed = await fetchVelocityUserPerps(connection, activeKp.publicKey).catch(() => []);
-      const stillOpen = refreshed.some(
-        (p) => p.kind === "order" && p.orderId === item.orderId && p.marketIndex === item.marketIndex
-      );
-      if (stillOpen) {
-        showToast({
-          variant: "info",
-          title: "Order Not Filled Yet",
-          message: `Tx confirmed, but Velocity vAMM did not cross ${item.asset}-PERP order #${item.orderId} yet.`,
-          explorerUrl: getExplorerTxUrl(sig),
-        });
-      } else {
-        showToast({
-          variant: "success",
-          title: "Order Filled",
-          message: `Filled ${item.asset}-PERP order #${item.orderId} against Velocity vAMM.`,
-          explorerUrl: getExplorerTxUrl(sig),
-        });
-      }
+      setActivePerps((prev) => prev.filter((p) => p.orderId !== item.orderId));
+      showToast({
+        variant: "success",
+        title: "Order Filled",
+        message: `Filled ${item.asset}-PERP order #${item.orderId} via TreaPerps.`,
+        explorerUrl: getExplorerTxUrl(sig),
+      });
       await loadData();
     } catch (err: any) {
       showToast({
@@ -1164,18 +1063,7 @@ export function TokenDetailView({
   };
 
   const filledPositions = activePerps.filter((i) => i.kind === "position");
-  const freeVelocityUsdt =
-    filledPositions.length === 0
-      ? velocityUsdt
-      : Math.max(
-          0,
-          velocityUsdt -
-            filledPositions.reduce(
-              (acc, pos) =>
-                acc + (pos.entryNotionalUsd ?? pos.sizeUnits * (markPrices[pos.asset] ?? 0)) * 0.2,
-              0
-            )
-        );
+  const freeVelocityUsdt = 0;
   const openOrders = activePerps.filter((i) => i.kind === "order");
 
   const activeOutcomeMarket = useMemo(() => {
@@ -1241,15 +1129,21 @@ export function TokenDetailView({
     <div className="flex h-full min-w-0 flex-col gap-1.5">
       <TokenTickerHeader
         displaySymbol={activeOutcomeMarket ? activeOutcomeTitle : sel.displaySymbol}
-        badgeSymbol={activeOutcomeMarket ? "sol" : (sel.equityAsset ?? sel.perpAsset).toLowerCase()}
-        equityAsset={activeOutcomeMarket ? null : sel.equityAsset}
+        badgeSymbol={activeOutcomeMarket ? "sol" : sel.perpAsset.toLowerCase()}
+        equityAsset={null}
         leverage={leverage}
         markPrice={markPrices[sel.perpAsset] ?? cgBook?.lastPrice ?? livePrice}
         oraclePrice={oraclePrice ?? cgBook?.indexPrice ?? null}
-        h24ChangePct={cgBook?.h24ChangePct ?? null}
-        volume24hUsd={cgBook?.volume24hUsd ?? null}
-        openInterestUsd={cgBook?.openInterestUsd ?? null}
-        fundingRate={cgBook?.fundingRate ?? null}
+        h24ChangePct={activeCgAsset?.priceChange24hPct ?? cgBook?.h24ChangePct ?? null}
+        volume24hUsd={onChainVolume24hUsd}
+        openInterestUsd={
+          perpMarketState ? perpMarketState.oiLongUsd + perpMarketState.oiShortUsd : null
+        }
+        fundingRate={
+          perpMarketState
+            ? (perpMarketState.borrowRatePerSecE9 / 1e9) * 3600
+            : (cgBook?.fundingRate ?? null)
+        }
         outcomeOptions={markets.slice(0, 8).map((m) => {
           const addr = m.publicKey.toBase58();
           const mTitle = decodeMarketName(m.account.name as any, addr.slice(0, 8));
@@ -1351,32 +1245,12 @@ export function TokenDetailView({
                 bids={orderBookRows.bids}
               />
             </div>
-            <div className="flex items-center justify-between border-t border-border/50 px-3 py-1">
-              <span className="font-mono text-[10.5px] text-muted">
-                Pyth · Velocity
-              </span>
-              <CoinGeckoAttribution prefix="OHLCV & Spot by" />
-            </div>
+
           </div>
         )}
       </div>
     </div>
   );
-
-  const cgBasisPct =
-    cgSpotPrice && cgSpotPrice > 0 && livePrice > 0
-      ? ((livePrice - cgSpotPrice) / cgSpotPrice) * 100
-      : null;
-
-  useEffect(() => {
-    const setCgAnchor = useAppStore.getState().setCgAnchor;
-    if (cgSpotPrice && cgSpotPrice > 0) {
-      setCgAnchor({ asset: sel.perpAsset, spotPrice: cgSpotPrice, basisPct: cgBasisPct });
-    } else {
-      setCgAnchor(null);
-    }
-    return () => setCgAnchor(null);
-  }, [sel.perpAsset, cgSpotPrice, cgBasisPct]);
 
   const orderBookPane = (
     <OrderBookPanel
@@ -1391,11 +1265,15 @@ export function TokenDetailView({
       oraclePrice={oraclePrice ?? cgBook?.indexPrice ?? null}
       candles={candles}
       trades={liveTrades}
-      fundingRate={cgBook?.fundingRate}
+      fundingRate={
+        perpMarketState
+          ? (perpMarketState.borrowRatePerSecE9 / 1e9) * 3600
+          : cgBook?.fundingRate
+      }
       callId={cgBook?.callId}
       nSigFigs={nSigFigs}
       onChangeSigFigs={setNSigFigs}
-      wsConnected={pythConnected || Boolean(cgBook)}
+      wsConnected={Boolean(cgBook)}
       onSelectPrice={(price) =>
         setSelectedBookPrice({
           price,
@@ -1544,7 +1422,7 @@ export function TokenDetailView({
     ) : (
       <PerpOrderTicket
         displaySymbol={sel.displaySymbol}
-        equityAsset={sel.equityAsset}
+        equityAsset={null}
         effectiveAddress={effectiveAddress}
         freeVelocityUsdt={freeVelocityUsdt}
         currentPositionUnits={filledPositions
@@ -1602,7 +1480,7 @@ export function TokenDetailView({
       filledPositions={filledPositions}
       openOrders={openOrders}
       orderHistory={[
-        ...velocityHistory,
+        ...orderHistory,
       ]}
       userOutcomes={userOutcomes}
       closingKey={closingKey}

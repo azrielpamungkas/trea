@@ -27,11 +27,11 @@ import {
   touchTradingSession,
 } from "./lib/tradingAccount";
 import {
-  buildOpenDriftPerpTx,
-  fetchVelocityOraclePrice,
-  fetchVelocityUserPerps,
+  fetchUserPerpPositions,
+  TREA_PERPS_PROGRAM_ID,
   type SupportedPerpAsset,
-} from "./lib/velocity-perps";
+} from "./lib/trea-perps";
+import { fetchCoinGeckoSpotPrices } from "./lib/coingecko";
 import { decodeMarketName, fetchAllPmAmmMarkets, marketState, quoteSwap } from "./lib/predictive";
 import { fetchWeeklyTokenUsage, recordOrderHistory } from "./lib/supabase";
 import { confirmSignature } from "./lib/confirmTx";
@@ -51,7 +51,7 @@ import {
   AgentWalletInfo,
   CronTickLog,
 } from "./types";
-import { API_BASE, SPL_MINTS, PROGRAM_ID } from "./config";
+import { API_BASE, SPL_MINTS } from "./config";
 import { makeWelcomeMsg, useChatSessions } from "./hooks/useChatSessions";
 import {
   callMcpTool,
@@ -386,7 +386,7 @@ export function App() {
       setPermitActive(true);
       setOnChainPermit({
         exists: true,
-        programId: PROGRAM_ID,
+        programId: TREA_PERPS_PROGRAM_ID,
         pdaAddress: data.pdaAddress,
         isActive: true,
         maxSpendPerTradeUsd: data.maxSpendPerTradeUsd ?? settings.dailyBudgetUsd,
@@ -416,7 +416,7 @@ export function App() {
           ? { ...prev, isActive: false }
           : {
             exists: true,
-            programId: PROGRAM_ID,
+            programId: TREA_PERPS_PROGRAM_ID,
             pdaAddress: data.pdaAddress,
             isActive: false,
             maxDailyBudgetUsd: 200,
@@ -470,23 +470,23 @@ export function App() {
         new PublicKey(PM_AMM_COLLATERAL_MINT)
       );
 
-      const [perpPositions, solPrice, btcPrice, ethPrice, rawMarkets] = await Promise.all([
-        tradingKp ? fetchVelocityUserPerps(connection, tradingKp.publicKey).catch(() => []) : Promise.resolve([]),
-        fetchVelocityOraclePrice(connection, "SOL").catch(() => null),
-        fetchVelocityOraclePrice(connection, "BTC").catch(() => null),
-        fetchVelocityOraclePrice(connection, "ETH").catch(() => null),
+      const [perpPositions, spotMap, rawMarkets] = await Promise.all([
+        tradingKp ? fetchUserPerpPositions(connection, tradingKp.publicKey).catch(() => []) : Promise.resolve([]),
+        fetchCoinGeckoSpotPrices().catch(() => ({} as Record<string, number>)),
         fetchAllPmAmmMarkets(pmClient).catch(() => []),
       ]);
+      const solPrice = spotMap["SOL"] ?? spotMap["solana"] ?? null;
+      const btcPrice = spotMap["BTC"] ?? spotMap["bitcoin"] ?? null;
+      const ethPrice = spotMap["ETH"] ?? spotMap["ethereum"] ?? null;
 
       const onChainContext = {
         perpPositions: perpPositions.map((p) => ({
-          kind: p.kind,
-          asset: p.asset,
-          marketIndex: p.marketIndex,
-          side: p.side,
-          sizeUnits: p.sizeUnits,
-          entryNotionalUsd: p.entryNotionalUsd,
-          orderId: p.orderId,
+          kind: "position" as const,
+          asset: p.market.toBase58(),
+          side: p.isLong ? ("long" as const) : ("short" as const),
+          sizeUsd: p.sizeUsd,
+          entryPriceUsd: p.entryPriceUsd,
+          posId: p.posId,
         })),
         oraclePrices: {
           ...(solPrice ? { SOL: solPrice } : {}),
@@ -687,6 +687,12 @@ export function App() {
                   iconType: "btc",
                   label: "PM-AMM Odds",
                   prompt: "Show active SOL pm-AMM pool odds and payout multipliers",
+                },
+                {
+                  id: "dex-backtest",
+                  iconType: "paper",
+                  label: "DEX Backtest",
+                  prompt: "Backtest SOL 5x long $100 on live Solana DEX pool OHLCV",
                 },
               ]}
               currentPrompt={prompt}

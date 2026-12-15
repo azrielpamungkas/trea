@@ -7,7 +7,7 @@ import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.j
 import { PM_AMM_COLLATERAL_MINT, PM_AMM_PROGRAM_ID } from "../../config";
 import { fetchOnChainClockSeconds, type MarketListItem } from "../../lib/predictive";
 import { pmAmmKeys } from "../../lib/queryKeys";
-import { fetchMarketRulesMap } from "../../lib/trea-hedge";
+import { fetchMarketRulesMap, fetchTreaPmAmmMarkets } from "../../lib/trea-hedge";
 
 export interface UserPmPosition {
   market: MarketListItem;
@@ -78,12 +78,7 @@ export function usePmAmmMarketsQuery(
 ) {
   return useQuery({
     queryKey: pmAmmKeys.markets(),
-    queryFn: async () => {
-      const ns = client.program.account as unknown as {
-        market: { all(): Promise<MarketListItem[]> };
-      };
-      return ns.market.all();
-    },
+    queryFn: () => fetchTreaPmAmmMarkets(client.program.provider.connection, client),
     refetchInterval: options?.refetchInterval ?? false,
   });
 }

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Tabs, ConnectWalletPrompt } from "../ui";
 import { decodeMarketName, type MarketListItem } from "../../lib/predictive";
-import { type ActivePerpItem } from "../../lib/velocity-perps";
+import { type ActivePerpItem } from "../../lib/trea-perps";
 import { TokenBadge } from "../ui/Icons";
 import { useAppStore } from "../../store/useAppStore";
 import { type OrderHistoryItem } from "./PerpOrderHistoryCard";
@@ -103,15 +103,6 @@ export function PositionsOrdersTable({
                   {walletBalance ? walletBalance.usdc.toFixed(2) : "0.00"}
                 </span>
               </div>
-              <div className="flex items-center justify-between py-2">
-                <div className="flex items-center gap-2">
-                  <TokenBadge symbol="usdt" size={18} />
-                  <span className="font-medium text-ink">USDT</span>
-                </div>
-                <span className="font-mono text-ink">
-                  {walletBalance?.usdt != null ? walletBalance.usdt.toFixed(2) : "0.00"}
-                </span>
-              </div>
             </div>
           </div>
 
@@ -141,15 +132,6 @@ export function PositionsOrdersTable({
                 </div>
                 <span className="font-mono text-ink">
                   {(agentWallet?.splBalances?.usdc ?? 0).toFixed(2)}
-                </span>
-              </div>
-              <div className="flex items-center justify-between py-2">
-                <div className="flex items-center gap-2">
-                  <TokenBadge symbol="usdt" size={18} />
-                  <span className="font-medium text-ink">USDT</span>
-                </div>
-                <span className="font-mono text-ink">
-                  {((agentWallet?.splBalances?.usdt ?? 0) + freeVelocityUsdt).toFixed(2)}
                 </span>
               </div>
             </div>
@@ -196,7 +178,7 @@ export function PositionsOrdersTable({
                   >
                     {isLong ? "B" : "S"}
                   </span>
-                  <span className="font-semibold text-white">{item.asset}USDT</span>
+                  <span className="font-semibold text-white">{item.asset}USDC</span>
                   <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-muted">
                     {item.marginMode ?? "Cross"} {leverage}x
                   </span>
@@ -250,7 +232,7 @@ export function PositionsOrdersTable({
               type: <span className="text-white">{entryPriceUsd ? "Limit" : "Market"}</span>,
               symbol: (
                 <div className="flex items-center gap-1.5 font-sans">
-                  <span className="font-semibold text-white">{item.asset}USDT</span>
+                  <span className="font-semibold text-white">{item.asset}USDC</span>
                   <span className="rounded bg-white/10 px-1 py-0.5 text-[10px] text-muted">
                     {item.marginMode ?? "Cross"}
                   </span>
@@ -305,7 +287,7 @@ export function PositionsOrdersTable({
             return {
               time: <span className="text-muted">{h.timestamp}</span>,
               type: <span className="text-white">{h.orderType}</span>,
-              symbol: <span className="font-sans font-semibold text-white">{h.asset}USDT</span>,
+              symbol: <span className="font-sans font-semibold text-white">{h.asset}USDC</span>,
               side: (
                 <span className={isLong ? "text-long" : "text-short"}>
                   {isLong ? "Buy/Long" : "Sell/Short"}

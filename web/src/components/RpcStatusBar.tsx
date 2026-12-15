@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { getActiveRpcPreset, RPC_PRESETS, setActiveRpcPreset, SOLANA_RPC_URL } from "../config";
-import { CoinGeckoAttribution, Select } from "./ui";
+import { getActiveRpcPreset, SOLANA_RPC_URL } from "../config";
+import { CoinGeckoAttribution } from "./ui";
 
 type RpcHealth = "checking" | "online" | "offline";
 
@@ -45,12 +45,6 @@ export function RpcStatusBar() {
     };
   }, []);
 
-  const handleSwitch = (id: string) => {
-    if (id === active.id) return;
-    setActiveRpcPreset(id);
-    window.location.reload();
-  };
-
   const dotClass =
     health === "online"
       ? "bg-long shadow-[0_0_8px_rgba(80,210,193,0.7)]"
@@ -74,17 +68,7 @@ export function RpcStatusBar() {
         <span className="font-medium text-muted">{statusLabel}</span>
       </span>
       <span className="h-3 w-px bg-border" />
-      <Select
-        aria-label="Active Solana RPC"
-        value={active.id}
-        onChange={handleSwitch}
-        size="sm"
-        variant="ghost"
-        align="right"
-        menuMinWidth={160}
-        options={RPC_PRESETS.map((preset) => ({ value: preset.id, label: preset.label }))}
-        className="px-1.5 py-0.5 font-medium text-mint"
-      />
+      <span className="px-1.5 py-0.5 font-medium text-mint">{active.label}</span>
       </div>
       <div className="hidden items-center px-3 py-1.5 sm:flex">
         <CoinGeckoAttribution prefix="Data provided by" className="font-sans" />

@@ -3,7 +3,7 @@ import type { Connection } from "@solana/web3.js";
 import { assertProgramsExecutable, describeUnexecutablePrograms } from "./programGuards";
 
 const PM_AMM = "GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y";
-const HEDGE = "2ZBcyqxeFq3VWGuiGK1G2VX3r6irC5wzrqs16HwYm84y";
+const HEDGE = "2b8BkDPHHQeZTuHtJagp39ktmmHroqip552jw3orpCwa";
 
 function connectionWith(accounts: Record<string, { executable: boolean } | null>) {
   return {

@@ -1,19 +1,19 @@
 {
   "claimData": {
     "provider": "http",
-    "parameters": "{\"body\":\"\",\"method\":\"GET\",\"responseMatches\":[{\"type\":\"regex\",\"value\":\"\\\"usd\\\":(?<solUsd>[0-9.]+)\"}],\"responseRedactions\":[],\"url\":\"https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd\"}",
-    "owner": "0xb7d4308f38ef8c13daf0ad1ea34d0bf9607defe6",
-    "timestampS": 1796383604,
-    "context": "{\"extractedParameters\":{\"solUsd\":\"67.09\"},\"providerHash\":\"0x2b101e5433afd028f3cb1a17b877a1126fb58474a4ac0ce4beeb5c85b95721e3\"}",
-    "identifier": "0x4288b27fd15726bb3f29e1002115244ca4856508135316152ec14010ddbdd545",
+    "parameters": "{\"body\":\"\",\"method\":\"GET\",\"responseMatches\":[{\"type\":\"regex\",\"value\":\"(?<decision>(?:maintain|lower|raise) the target range for the federal funds rate[^<.]+)\"}],\"responseRedactions\":[],\"url\":\"https://www.federalreserve.gov/newsevents/pressreleases/monetary20261028a.htm\"}",
+    "owner": "0x6dcac8f68521506d81ac22fdf26153daad4deb8a",
+    "timestampS": 1796830074,
+    "context": "{\"extractedParameters\":{\"decision\":\"maintain the target range for the federal funds rate at 3-3/4 to 4 percent, in support of the Federal Reserve's dual mandate\"},\"providerHash\":\"0xb3c9c17905947229413bf1d85b26af813bbaaf1ffcc7b172278619e1d5adb510\"}",
+    "identifier": "0xdce4e3ac58acbf88990957b5b3c9cbc07268c65c499a5d8db2087ff9a6749a68",
     "epoch": 1
   },
-  "identifier": "0x4288b27fd15726bb3f29e1002115244ca4856508135316152ec14010ddbdd545",
+  "identifier": "0xdce4e3ac58acbf88990957b5b3c9cbc07268c65c499a5d8db2087ff9a6749a68",
   "signatures": [
-    "0xe3b86b5b4568bd17099fcc73c2e44b71aad9a570e696a0c3dceb6715fbc34a8119c26bbcc2c07c891c35057f3a647d4248c31531f5544ec876580cab72b58a611c"
+    "0x368d89effb5b596356d49030e415c1983898863d4c26286109571245b712d67877d8b817e4f383223a192ea3d329a84f3bfe11904c500bff62cc0c0e0acd46ee1b"
   ],
   "extractedParameterValues": {
-    "solUsd": "67.09"
+    "decision": "maintain the target range for the federal funds rate at 3-3/4 to 4 percent, in support of the Federal Reserve's dual mandate"
   },
   "witnesses": [
     {

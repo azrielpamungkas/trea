@@ -1,4 +1,4 @@
-import type { ActivePerpItem } from "../../lib/velocity-perps";
+import type { ActivePerpItem } from "../../lib/trea-perps";
 import { Button } from "../ui";
 
 interface PerpPositionCardProps {

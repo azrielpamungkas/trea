@@ -25,7 +25,7 @@ function getSupabaseProxyHeaders(): Record<string, string> {
   return headers;
 }
 
-async function fetchCgProxy(path: string, params: Record<string, string>): Promise<{ callId: string; data: any } | null> {
+export async function fetchCgProxy(path: string, params: Record<string, string>): Promise<{ callId: string; data: any } | null> {
   const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.replace(/\/+$/, "");
   if (!supabaseUrl) return null;
   try {
@@ -102,13 +102,17 @@ const ASSET_TO_CG_ID: Record<string, string> = {
   SOL: "solana",
   BTC: "bitcoin",
   ETH: "ethereum",
+  NVDA: "nvidia-xstock",
+  TSLA: "tesla-xstock",
+  AAPL: "apple-xstock",
+  GOOG: "alphabet-xstock",
 };
 
 export async function fetchCoinGeckoOhlc(
   asset: string,
   interval: string
 ): Promise<TokenChartCandle[] | null> {
-  const coinId = ASSET_TO_CG_ID[asset.toUpperCase()];
+  const coinId = ASSET_TO_CG_ID[asset.toUpperCase()] ?? asset.toLowerCase();
   if (!coinId) return null;
 
   const days =
@@ -153,9 +157,85 @@ export async function fetchCoinGeckoOhlc(
   return Array.from(daily.values()).sort((a, b) => a.time - b.time);
 }
 
-export async function fetchCoinGeckoSpotPrices(): Promise<Record<string, number>> {
+const SYMBOL_TO_CG_ID_HINT: Record<string, string> = {
+  BTC: "bitcoin",
+  ETH: "ethereum",
+  SOL: "solana",
+  BNB: "binancecoin",
+  XRP: "ripple",
+  TRX: "tron",
+  HYPE: "hyperliquid",
+  ZEC: "zcash",
+  LEO: "leo-token",
+  DOGE: "dogecoin",
+  ADA: "cardano",
+  AVAX: "avalanche-2",
+  LINK: "chainlink",
+  NVDA: "nvidia-xstock",
+  CRCL: "circle-xstock",
+  STRC: "strategy-pp-variable-xstock",
+  SPCXX: "spacex-xstocks",
+  SPY: "sp500-xstock",
+  MSTR: "microstrategy-xstock",
+  QQQ: "nasdaq-xstock",
+  GOOG: "alphabet-xstock",
+  TSLA: "tesla-xstock",
+  AAPL: "apple-xstock",
+  MSFT: "microsoft-xstock",
+  AMZN: "amazon-xstock",
+  META: "meta-xstock",
+  COIN: "coinbase-xstock",
+  ANT: "anthropic-xstock",
+};
+
+export async function resolveCgIdBySymbol(symbol: string): Promise<string | null> {
+  const key = symbol.trim().toUpperCase();
+  if (!key || key === "EVENT") return null;
+
+  let cgId: string | undefined = SYMBOL_TO_CG_ID_HINT[key];
+  if (!cgId) {
+    const catalog = await fetchCoinGeckoCatalog().catch(() => []);
+    const match = catalog.find((a) => {
+      const s = a.symbol.toUpperCase();
+      return s === key || (a.category === "STOCK" && s === `${key}X`);
+    });
+    cgId = match?.id;
+  }
+  return cgId ?? null;
+}
+
+export async function fetchSpotPriceBySymbol(symbol: string): Promise<number | null> {
+  const cgId = await resolveCgIdBySymbol(symbol);
+  if (!cgId) return null;
+
   const proxied = await fetchCgProxy("/simple/price", {
-    ids: "solana,bitcoin,ethereum",
+    ids: cgId,
+    vs_currencies: "usd",
+  });
+  const px = Number(proxied?.data?.[cgId]?.usd);
+  return Number.isFinite(px) && px > 0 ? px : null;
+}
+
+export async function fetchRecentPriceHistoryBySymbol(symbol: string): Promise<number[]> {
+  const cgId = await resolveCgIdBySymbol(symbol);
+  if (!cgId) return [];
+
+  const proxied = await fetchCgProxy(`/coins/${encodeURIComponent(cgId)}/market_chart`, {
+    vs_currency: "usd",
+    days: "1",
+  });
+  const prices = proxied?.data?.prices;
+  if (!Array.isArray(prices)) return [];
+  return prices
+    .slice(-16)
+    .map((p: any) => Number(Array.isArray(p) ? p[1] : NaN))
+    .filter((n: number) => Number.isFinite(n) && n > 0);
+}
+
+export async function fetchCoinGeckoSpotPrices(): Promise<Record<string, number>> {
+  const ids = "solana,bitcoin,ethereum,nvidia-xstock,tesla-xstock,apple-xstock,alphabet-xstock";
+  const proxied = await fetchCgProxy("/simple/price", {
+    ids,
     vs_currencies: "usd",
   });
   const d = proxied?.data;
@@ -163,5 +243,91 @@ export async function fetchCoinGeckoSpotPrices(): Promise<Record<string, number>
   if (d?.solana?.usd) out.SOL = Number(d.solana.usd);
   if (d?.bitcoin?.usd) out.BTC = Number(d.bitcoin.usd);
   if (d?.ethereum?.usd) out.ETH = Number(d.ethereum.usd);
+  if (d?.["nvidia-xstock"]?.usd) out.NVDA = Number(d["nvidia-xstock"].usd);
+  if (d?.["tesla-xstock"]?.usd) out.TSLA = Number(d["tesla-xstock"].usd);
+  if (d?.["apple-xstock"]?.usd) out.AAPL = Number(d["apple-xstock"].usd);
+  if (d?.["alphabet-xstock"]?.usd) out.GOOG = Number(d["alphabet-xstock"].usd);
   return out;
+}
+
+export interface CoinGeckoMarketAsset {
+  id: string;
+  symbol: string;
+  name: string;
+  image: string;
+  currentPrice: number | null;
+  marketCapRank: number | null;
+  priceChange24hPct: number | null;
+  category: "CRYPTO" | "STOCK";
+}
+
+async function fetchCgMarketsPage(params: Record<string, string>): Promise<any[]> {
+  const proxied = await fetchCgProxy("/coins/markets", params);
+  return Array.isArray(proxied?.data) ? proxied.data : [];
+}
+
+function mapMarketAsset(raw: any, category: "CRYPTO" | "STOCK"): CoinGeckoMarketAsset | null {
+  if (!raw?.id || !raw?.symbol) return null;
+  const price = Number(raw.current_price);
+  const rank = Number(raw.market_cap_rank);
+  const chg = Number(raw.price_change_percentage_24h);
+  return {
+    id: String(raw.id),
+    symbol: String(raw.symbol).toUpperCase(),
+    name: String(raw.name || raw.symbol),
+    image: String(raw.image || ""),
+    currentPrice: Number.isFinite(price) && price > 0 ? price : null,
+    marketCapRank: Number.isFinite(rank) && rank > 0 ? rank : null,
+    priceChange24hPct: Number.isFinite(chg) ? chg : null,
+    category,
+  };
+}
+
+let catalogCache: { ts: number; data: CoinGeckoMarketAsset[] } | null = null;
+
+export async function fetchCoinGeckoCatalog(forceRefresh = false): Promise<CoinGeckoMarketAsset[]> {
+  if (!forceRefresh && catalogCache && Date.now() - catalogCache.ts < 60_000) {
+    return catalogCache.data;
+  }
+
+  const [topCoinsRaw, xStocksRaw] = await Promise.all([
+    fetchCgMarketsPage({
+      vs_currency: "usd",
+      order: "market_cap_desc",
+      per_page: "100",
+      page: "1",
+      sparkline: "false",
+    }),
+    fetchCgMarketsPage({
+      vs_currency: "usd",
+      category: "xstocks-ecosystem",
+      order: "market_cap_desc",
+      per_page: "250",
+      page: "1",
+      sparkline: "false",
+    }),
+  ]);
+
+  const seen = new Set<string>();
+  const combined: CoinGeckoMarketAsset[] = [];
+
+  for (const raw of xStocksRaw) {
+    const mapped = mapMarketAsset(raw, "STOCK");
+    if (mapped && !seen.has(mapped.id)) {
+      seen.add(mapped.id);
+      combined.push(mapped);
+    }
+  }
+  for (const raw of topCoinsRaw) {
+    const mapped = mapMarketAsset(raw, "CRYPTO");
+    if (mapped && !seen.has(mapped.id)) {
+      seen.add(mapped.id);
+      combined.push(mapped);
+    }
+  }
+
+  if (combined.length > 0) {
+    catalogCache = { ts: Date.now(), data: combined };
+  }
+  return combined;
 }

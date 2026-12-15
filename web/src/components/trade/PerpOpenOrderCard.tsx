@@ -1,4 +1,4 @@
-import type { ActivePerpItem } from "../../lib/velocity-perps";
+import type { ActivePerpItem } from "../../lib/trea-perps";
 
 interface PerpOpenOrderCardProps {
   item: ActivePerpItem & { entryPriceUsd?: number };

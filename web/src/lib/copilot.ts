@@ -1,4 +1,5 @@
 import type { DecisionArtifact, TicketPrefill } from "../types";
+import { runDexStrategyBacktest, SAMPLE_SOLANA_POOLS } from "./backtester";
 
 export interface CopilotOnChainContext {
   perpPositions?: Array<{
@@ -115,7 +116,9 @@ export function parseCopilotIntent(message: string): CopilotIntent {
   const collateralUsdc = Number.isFinite(rawAmt) ? Math.max(10, Math.min(500, rawAmt)) : 50;
 
   let artifactType: DecisionArtifact["type"] = "hedge_payoff";
-  if (/\b(edge|odds|strike|pool|multiplier)\b/.test(lower)) {
+  if (/\b(backtest|survivorship|dead\s*pool|illiquid|ohlcv|historical)\b/.test(lower)) {
+    artifactType = "backtest_report";
+  } else if (/\b(edge|odds|strike|pool|multiplier)\b/.test(lower)) {
     artifactType = "edge_finder";
   } else if (/\b(catalyst|event|news|volatil|expiry)\b/.test(lower)) {
     artifactType = "catalyst_matrix";
@@ -241,6 +244,33 @@ export function buildArtifactFromSnapshot(
     };
   }
 
+  if (artifactType === "backtest_report") {
+    const sampleKey =
+      params.asset === "BTC"
+        ? "BTC_POOL"
+        : params.asset === "ETH"
+          ? "ETH_POOL"
+          : "SOL_ACTIVE";
+    const pool = SAMPLE_SOLANA_POOLS[sampleKey];
+    const bt = runDexStrategyBacktest({
+      asset: params.asset,
+      poolName: pool.poolName,
+      poolAddress: pool.poolAddress,
+      side: params.side,
+      leverage: params.leverage,
+      collateralUsdc: params.collateralUsdc,
+      timeframe: "1h",
+      ohlcv: pool.ohlcv,
+      reserveUsd: pool.reserveUsd,
+      recentTradesCount: pool.recentTradesCount,
+    });
+    return {
+      type: "backtest_report",
+      ...bt,
+      prefill,
+    };
+  }
+
   return {
     type: "catalyst_matrix",
     title: "Active Catalyst & Volatility Matrix",
@@ -319,6 +349,55 @@ export function runDeterministicCopilot(
           category: "mcp",
           summary: `${positions.length} positions · $${totalNotional.toFixed(0)} notional`,
           args: { message },
+          result: artifact,
+        },
+      ],
+    };
+  }
+
+  const isBacktest = /\b(backtest|survivorship|dead\s*pool|illiquid|ohlcv|historical)\b/.test(lower);
+  if (isBacktest) {
+    const useDeadPool = /\b(dead|rug|illiquid|survivorship)\b/.test(lower);
+    const pool = useDeadPool
+      ? SAMPLE_SOLANA_POOLS.DEAD_MEME
+      : intent.asset === "BTC"
+        ? SAMPLE_SOLANA_POOLS.BTC_POOL
+        : intent.asset === "ETH"
+          ? SAMPLE_SOLANA_POOLS.ETH_POOL
+          : SAMPLE_SOLANA_POOLS.SOL_ACTIVE;
+    const bt = runDexStrategyBacktest({
+      asset: pool.asset,
+      poolName: pool.poolName,
+      poolAddress: pool.poolAddress,
+      side: intent.side,
+      leverage: intent.leverage,
+      collateralUsdc: intent.collateralUsdc,
+      timeframe: "1h",
+      ohlcv: pool.ohlcv,
+      reserveUsd: pool.reserveUsd,
+      recentTradesCount: pool.recentTradesCount,
+    });
+    const artifact: DecisionArtifact = {
+      type: "backtest_report",
+      ...bt,
+      prefill: {
+        asset: intent.asset,
+        side: intent.side,
+        leverage: intent.leverage,
+        collateralUsdc: intent.collateralUsdc,
+        hedgeAmountMusdc: intent.hedgeStakeMusdc,
+        pmMarketPubkey: ctx.pmMarkets?.find((m) => !m.resolved)?.pubkey,
+      },
+    };
+    return {
+      reply: `${bt.poolName} (${bt.timeframe}): ${bt.netPnlUsd >= 0 ? "+" : "-"}$${Math.abs(bt.netPnlUsd).toFixed(2)} (${bt.netReturnPct >= 0 ? "+" : ""}${bt.netReturnPct}%).`,
+      artifact,
+      toolCalls: [
+        {
+          tool: "run_dex_strategy_backtest",
+          category: "coingecko",
+          summary: `${bt.poolStatus} · ${bt.netReturnPct}% return`,
+          args: { asset: intent.asset, useDeadPool },
           result: artifact,
         },
       ],

@@ -24,6 +24,7 @@ export {
 export { ResizeHandle } from "./ResizeHandle";
 export { SectionHeader, type SectionHeaderProps } from "./SectionHeader";
 export { Select, type SelectOption, type SelectProps } from "./Select";
+export { Skeleton, StatCardSkeleton, TableRowSkeleton } from "./Skeleton";
 export { StatCard, type StatCardProps } from "./StatCard";
 export { StatusBadge, type StatusBadgeVariant } from "./StatusBadge";
 export { Tabs, type TabItem, type TabsProps, type TabsVariant } from "./Tabs";

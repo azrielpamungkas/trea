@@ -3,7 +3,7 @@ import { DecisionArtifact, TicketPrefill } from "../../../types";
 import { useAppStore } from "../../../store/useAppStore";
 import { useToastStore } from "../../../store/useToastStore";
 import { Button } from "../../ui";
-import { ArrowRightIcon, ShieldIcon, TokenBadge } from "../../ui/Icons";
+import { TokenBadge } from "../../ui/Icons";
 import { ROUTES } from "../../../router";
 import { validateAgentPrefill } from "../../../lib/agentPolicy";
 
@@ -14,6 +14,79 @@ interface DecisionArtifactCardProps {
 function formatSignedUsd(v: number): string {
   const abs = Math.abs(v).toFixed(2);
   return v >= 0 ? `+$${abs}` : `-$${abs}`;
+}
+
+function formatCompactUsd(v: number): string {
+  if (v >= 1_000_000) return `$${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1_000) return `$${(v / 1_000).toFixed(1)}K`;
+  return `$${Math.round(v)}`;
+}
+
+function BacktestSimulationChart({
+  curve,
+  isPositive,
+}: {
+  curve: number[];
+  isPositive: boolean;
+}) {
+  const width = 240;
+  const height = 64;
+  const padX = 4;
+  const padY = 6;
+  const startEq = curve[0] ?? 100;
+  const endEq = curve[curve.length - 1] ?? startEq;
+  const minVal = Math.min(...curve, startEq);
+  const maxVal = Math.max(...curve, startEq);
+  const span = Math.max(1, maxVal - minVal);
+
+  const toX = (idx: number) =>
+    padX + (idx / Math.max(1, curve.length - 1)) * (width - padX * 2);
+  const toY = (val: number) =>
+    height - padY - ((val - minVal) / span) * (height - padY * 2);
+
+  const points = curve.map((v, i) => `${toX(i).toFixed(1)},${toY(v).toFixed(1)}`).join(" ");
+  const baselineY = toY(startEq);
+  const lastX = toX(curve.length - 1);
+  const lastY = toY(endEq);
+  const areaPoints = `${toX(0).toFixed(1)},${baselineY.toFixed(1)} ${points} ${lastX.toFixed(1)},${baselineY.toFixed(1)}`;
+
+  return (
+    <div data-slot="backtest-chart" className="space-y-1">
+      <div className="flex items-center justify-between text-[10px] font-mono text-muted">
+        <span>Start ${startEq.toFixed(0)}</span>
+        <span className={isPositive ? "text-mint" : "text-red"}>
+          End ${endEq.toFixed(2)}
+        </span>
+      </div>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className={`w-full h-16 overflow-visible ${isPositive ? "text-mint" : "text-red"}`}
+        role="img"
+        aria-label="Simulated equity curve"
+      >
+        <line
+          x1={padX}
+          y1={baselineY}
+          x2={width - padX}
+          y2={baselineY}
+          stroke="currentColor"
+          strokeOpacity="0.25"
+          strokeWidth="1"
+          strokeDasharray="3 3"
+        />
+        <polygon points={areaPoints} fill="currentColor" fillOpacity="0.1" />
+        <polyline
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          points={points}
+        />
+        <circle cx={lastX} cy={lastY} r="2.5" fill="currentColor" />
+      </svg>
+    </div>
+  );
 }
 
 export function DecisionArtifactCard({ artifact }: DecisionArtifactCardProps) {
@@ -41,18 +114,36 @@ export function DecisionArtifactCard({ artifact }: DecisionArtifactCardProps) {
   };
 
   return (
-    <div className="w-full max-w-[95%] rounded-xl border border-border-hover bg-card p-3 text-xs text-ink space-y-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_4px_16px_rgba(0,0,0,0.35)]">
-      <div className="flex items-center justify-between gap-2 border-b border-border pb-2">
+    <article
+      data-component="DecisionArtifactCard"
+      data-state="populated"
+      className="w-full max-w-[95%] rounded-xl border border-border-hover bg-card p-3 text-xs text-ink space-y-2.5"
+    >
+      <header data-slot="header" className="flex items-center justify-between gap-2 border-b border-border pb-2">
         <div className="flex items-center gap-1.5 min-w-0">
-          <span className="text-mint shrink-0">
-            <ShieldIcon size={13} />
+          {"asset" in artifact && artifact.asset && (
+            <span className="shrink-0 inline-flex items-center">
+              <TokenBadge symbol={artifact.asset} size={16} />
+            </span>
+          )}
+          <span className="font-semibold text-ink truncate" title={artifact.type === "backtest_report" ? artifact.poolAddress : artifact.title}>
+            {artifact.type === "backtest_report"
+              ? `${artifact.poolName} (${artifact.timeframe})`
+              : artifact.title}
           </span>
-          <span className="font-semibold text-ink truncate">{artifact.title}</span>
         </div>
-        <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-panel border border-border text-muted shrink-0">
-          {artifact.type.replace(/_/g, " ")}
-        </span>
-      </div>
+        {artifact.type === "backtest_report" && artifact.poolStatus !== "active" && (
+          <span
+            className={`px-1.5 py-0.5 rounded font-mono text-[10px] uppercase shrink-0 border ${
+              artifact.poolStatus === "dead"
+                ? "border-red/40 bg-red/10 text-red"
+                : "border-amber/40 bg-amber/10 text-amber"
+            }`}
+          >
+            {artifact.poolStatus}
+          </span>
+        )}
+      </header>
 
       {artifact.type === "instrument_verdict" && (
         <div className="space-y-2">
@@ -104,8 +195,8 @@ export function DecisionArtifactCard({ artifact }: DecisionArtifactCardProps) {
           <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
             <span className="inline-flex items-center gap-1">
               <span>Margin:</span>
-              <TokenBadge symbol="usdt" size={14} />
-              <span className="font-mono text-ink">{artifact.collateralUsdc} USDT</span>
+              <TokenBadge symbol="usdc" size={14} />
+              <span className="font-mono text-ink">{artifact.collateralUsdc} USDC</span>
               <span>· {artifact.leverage}x</span>
             </span>
             <span className="inline-flex items-center gap-1">
@@ -226,17 +317,84 @@ export function DecisionArtifactCard({ artifact }: DecisionArtifactCardProps) {
         </div>
       )}
 
+      {artifact.type === "backtest_report" && (() => {
+        const fallbackStart = artifact.prefill?.collateralUsdc ?? 100;
+        const fallbackEnd = Math.max(0, fallbackStart + artifact.netPnlUsd);
+        const curve =
+          Array.isArray(artifact.equityCurve) && artifact.equityCurve.length >= 2
+            ? artifact.equityCurve
+            : [fallbackStart, fallbackEnd];
+        const isPositive = artifact.netPnlUsd >= 0;
+
+        return (
+          <div className="space-y-2.5">
+            <BacktestSimulationChart curve={curve} isPositive={isPositive} />
+
+            <div
+              data-slot="backtest-metrics"
+              className="grid grid-cols-4 gap-2 border-t border-border pt-2 font-mono"
+            >
+              <div>
+                <div className="text-[10px] text-muted">PnL</div>
+                <div className={`text-xs font-semibold ${isPositive ? "text-mint" : "text-red"}`}>
+                  {formatSignedUsd(artifact.netPnlUsd)}
+                </div>
+                <div className={`text-[10px] ${isPositive ? "text-mint/80" : "text-red/80"}`}>
+                  {artifact.netReturnPct >= 0 ? "+" : ""}
+                  {artifact.netReturnPct}%
+                </div>
+              </div>
+
+              <div>
+                <div className="text-[10px] text-muted">Max DD</div>
+                <div className="text-xs font-semibold text-red">-{artifact.maxDrawdownPct}%</div>
+                <div className="text-[10px] text-muted">{artifact.candlesAnalyzed} bars</div>
+              </div>
+
+              <div>
+                <div className="text-[10px] text-muted">Win</div>
+                <div className="text-xs font-semibold text-ink">{artifact.winRatePct}%</div>
+                <div className="text-[10px] text-muted">{artifact.totalTrades} trades</div>
+              </div>
+
+              <div>
+                <div className="text-[10px] text-muted">Fee/Slip</div>
+                <div className="text-xs font-semibold text-ink">
+                  {(artifact.feePct + artifact.slippagePct).toFixed(2)}%
+                </div>
+                <div className="text-[10px] text-muted">
+                  {artifact.feePct}+{artifact.slippagePct}%
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between border-t border-border pt-1.5 text-[10px] text-muted font-mono">
+              <span>Liq {formatCompactUsd(artifact.reserveUsd)}</span>
+              <a
+                href="https://www.coingecko.com/en/api"
+                target="_blank"
+                rel="noreferrer"
+                data-testid="backtest-coingecko-link"
+                className="hover:text-ink underline decoration-border"
+              >
+                CoinGecko
+              </a>
+            </div>
+          </div>
+        );
+      })()}
+
       {artifact.prefill && (
         <Button
           variant="primary"
           size="sm"
+          data-testid="decision-artifact-prefill-btn"
           onClick={() => handlePrefill(artifact.prefill!)}
           className="w-full"
         >
           <span>Prefill Order Ticket</span>
-          <ArrowRightIcon size={12} />
         </Button>
       )}
-    </div>
+    </article>
   );
 }

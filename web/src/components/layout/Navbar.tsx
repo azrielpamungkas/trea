@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
-import { LAMPORTS_PER_SOL, PublicKey, Transaction } from "@solana/web3.js";
+import { LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import {
   createAssociatedTokenAccountIdempotentInstruction,
   createTransferInstruction,
@@ -21,10 +21,9 @@ import {
   isSurfpoolRpc,
   touchTradingSession,
 } from "../../lib/tradingAccount";
-import { buildDepositVaultTx } from "../../lib/trea-core";
 import { parseSolanaTxError } from "../../lib/solanaErrors";
 import { confirmSignature } from "../../lib/confirmTx";
-import { SPL_MINTS, getVelocityUsdtMint, PM_AMM_COLLATERAL_MINT, SOLANA_RPC_URL, getExplorerAddressUrl, getExplorerTxUrl } from "../../config";
+import { SPL_MINTS, PM_AMM_COLLATERAL_MINT, SOLANA_RPC_URL, getExplorerAddressUrl, getExplorerTxUrl } from "../../config";
 import { useAppStore } from "../../store/useAppStore";
 import { useToastStore } from "../../store/useToastStore";
 import { AppRoute, NAV_ITEMS, ROUTES } from "../../router";
@@ -86,13 +85,11 @@ export function Navbar({
 
       if (surfpool) {
         sig = await fundTradingAccountViaSurfpool(connection, kp.publicKey, amount, asset);
-      } else if (asset === "USDT" || asset === "USDC") {
+      } else if (asset === "USDC") {
         if (!publicKey || !sendTransaction) {
-          throw new Error(`Connect your main Solana wallet to transfer ${asset} to Trading Account.`);
+          throw new Error("Connect your main Solana wallet to transfer USDC to Trading Account.");
         }
-        const mint = new PublicKey(
-          asset === "USDT" ? getVelocityUsdtMint() : PM_AMM_COLLATERAL_MINT
-        );
+        const mint = new PublicKey(PM_AMM_COLLATERAL_MINT);
         const fromAta = getAssociatedTokenAddressSync(mint, publicKey);
         const toAta = getAssociatedTokenAddressSync(mint, kp.publicKey);
         const rawAmt = BigInt(Math.max(1, Math.round(amount * 1_000_000)));
@@ -102,19 +99,18 @@ export function Navbar({
         sig = await sendTransaction(tx, connection);
         await confirmSignature(connection, sig, "confirmed");
       } else {
-        const tradingBal = await connection.getBalance(kp.publicKey, "confirmed");
-        const requiredLamports = Math.round(amount * LAMPORTS_PER_SOL) + 5_000_000;
-        if (tradingBal < requiredLamports) {
-          throw new Error(
-            `Insufficient SOL in Trading Account (${(tradingBal / LAMPORTS_PER_SOL).toFixed(4)} SOL). Click 'Airdrop 1 SOL' first.`
-          );
+        if (!publicKey || !sendTransaction) {
+          throw new Error("Connect your main Solana wallet to transfer SOL to Trading Account.");
         }
-        const tx = await buildDepositVaultTx(connection, kp.publicKey, amount);
-        tx.feePayer = kp.publicKey;
-        const latest = await connection.getLatestBlockhash("confirmed");
-        tx.recentBlockhash = latest.blockhash;
-        tx.sign(kp);
-        sig = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false });
+        const lamports = Math.max(1, Math.round(amount * LAMPORTS_PER_SOL));
+        const tx = new Transaction().add(
+          SystemProgram.transfer({
+            fromPubkey: publicKey,
+            toPubkey: kp.publicKey,
+            lamports,
+          })
+        );
+        sig = await sendTransaction(tx, connection);
         await confirmSignature(connection, sig, "confirmed");
       }
 

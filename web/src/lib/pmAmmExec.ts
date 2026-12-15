@@ -26,7 +26,7 @@ import { airdropSol, isSurfpoolRpc, surfpoolSetTokenAccount } from "./tradingAcc
 export const MIN_PM_AMM_SOL_LAMPORTS = 10_000_000; // 0.01 SOL for rent + fees
 export const MIN_CREATE_MARKET_SOL_LAMPORTS = 25_000_000; // 0.025 SOL for market + rules rent
 export const PM_AMM_HEAVY_CU = 1_400_000;
-export const MIN_INITIAL_LIQUIDITY_USDC = 25;
+export const MIN_INITIAL_LIQUIDITY_USDC = 1;
 const MAX_TX_BYTES = 1232;
 
 export class InsufficientTradingSolError extends Error {

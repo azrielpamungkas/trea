@@ -1,6 +1,6 @@
 import path from "path";
 import type { Plugin } from "vite";
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
@@ -60,37 +60,52 @@ function reclaimVerifyPlugin(): Plugin {
   };
 }
 
-export default defineConfig({
-  plugins: [react(), tailwindcss(), reclaimVerifyPlugin()],
-  server: {
-    proxy: {
-      // Surfpool local (matches RPC_PRESETS[0] in src/config.ts). trea_hedge and
-      // trea_core only exist here, so this must not point at a remote cluster.
-      "/api/solana-rpc": {
-        target: "http://127.0.0.1:8899",
-        changeOrigin: true,
-        rewrite: () => "/",
-      },
-    },
-  },
-  resolve: {
-    alias: {
-      events: "events",
-    },
-  },
-  define: {
-    "process.env": {},
-    global: "globalThis",
-  },
-  build: {
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          "vendor-charts": ["lightweight-charts"],
-          "vendor-supabase": ["@supabase/supabase-js"],
-          "vendor-solana": ["@solana/web3.js"],
+export default defineConfig(({ mode }) => {
+  const rootEnv = loadEnv(mode, path.resolve(__dirname, ".."), "");
+  const heliusHost = (rootEnv.HELIUS_URL || process.env.HELIUS_URL || "devnet.helius-rpc.com")
+    .replace(/^https?:\/\//i, "")
+    .replace(/^wss?:\/\//i, "")
+    .replace(/\/+$/, "");
+  const heliusApiKey = (rootEnv.HELIUS_API_KEY || process.env.HELIUS_API_KEY || "").trim();
+  const heliusQuery = heliusApiKey ? `/?api-key=${heliusApiKey}` : "/";
+
+  return {
+    plugins: [react(), tailwindcss(), reclaimVerifyPlugin()],
+    server: {
+      proxy: {
+        "/api/solana-rpc": {
+          target: "http://127.0.0.1:8899",
+          changeOrigin: true,
+          rewrite: () => "/",
+        },
+        // Helius Devnet RPC + WebSocket proxy (reads HELIUS_URL & HELIUS_API_KEY from root .env)
+        "/api/devnet-rpc": {
+          target: `https://${heliusHost}`,
+          changeOrigin: true,
+          ws: true,
+          rewrite: () => heliusQuery,
         },
       },
     },
-  },
+    resolve: {
+      alias: {
+        events: "events",
+      },
+    },
+    define: {
+      "process.env": {},
+      global: "globalThis",
+    },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks: {
+            "vendor-charts": ["lightweight-charts"],
+            "vendor-supabase": ["@supabase/supabase-js"],
+            "vendor-solana": ["@solana/web3.js"],
+          },
+        },
+      },
+    },
+  };
 });

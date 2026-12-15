@@ -5,12 +5,16 @@ resolution = true
 skip-lint = false
 
 [programs.localnet]
-trea_core = "E42yC9FK9ZJyJthH83f3TodsUGQDVGT5nV8gYbQZK5tE"
-trea_hedge = "2ZBcyqxeFq3VWGuiGK1G2VX3r6irC5wzrqs16HwYm84y"
+trea_hedge = "2b8BkDPHHQeZTuHtJagp39ktmmHroqip552jw3orpCwa"
+trea_oracle = "Ay3dzGuWrKMKGU5BybtjjhzcsMeXKR7fVfejJVSwRZxL"
+trea_pools = "Dusb4dQBTLYx1X2KTv4FTvTodUwE1X9WgqgmZ4Gsm5Es"
+trea_perps = "8pwJL9UHpUfa1cyULUYqdHodkjnhR69bTVrkp5h7LHRW"
 
 [programs.devnet]
-trea_core = "E42yC9FK9ZJyJthH83f3TodsUGQDVGT5nV8gYbQZK5tE"
-trea_hedge = "2ZBcyqxeFq3VWGuiGK1G2VX3r6irC5wzrqs16HwYm84y"
+trea_hedge = "2b8BkDPHHQeZTuHtJagp39ktmmHroqip552jw3orpCwa"
+trea_oracle = "Ay3dzGuWrKMKGU5BybtjjhzcsMeXKR7fVfejJVSwRZxL"
+trea_pools = "Dusb4dQBTLYx1X2KTv4FTvTodUwE1X9WgqgmZ4Gsm5Es"
+trea_perps = "8pwJL9UHpUfa1cyULUYqdHodkjnhR69bTVrkp5h7LHRW"
 
 [registry]
 url = "https://api.apr.dev"

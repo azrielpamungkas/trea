@@ -49,7 +49,8 @@ export function ChatMessageList({
               <div className="w-full max-w-[92%]">
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-card border border-border text-[11px] font-medium text-muted hover:text-ink hover:bg-hover transition-colors cursor-pointer"
+                  data-testid="chat-call-service-toggle"
+                  className="inline-flex items-center gap-1 py-0.5 text-[11px] font-medium text-muted/80 hover:text-ink transition-colors cursor-pointer bg-transparent border-0"
                   onClick={() =>
                     setExpandedCalls((prev) => ({
                       ...prev,
@@ -65,17 +66,17 @@ export function ChatMessageList({
                 </button>
 
                 {isCallsOpen && (
-                  <div className="mt-1.5 space-y-1">
+                  <div className="mt-1 pl-2 space-y-1">
                     {msg.toolCalls.map((tc, idx) => (
                       <div
                         key={idx}
-                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-card border border-border text-[11px]"
+                        className="flex items-center justify-between gap-2 py-0.5 text-[11px]"
                       >
-                        <span className="font-mono text-mint shrink-0">
+                        <span className="font-mono text-muted shrink-0">
                           {tc.category === "tx" ? "TX" : tc.category === "strategy" ? "CRON" : "MCP"}
                           : {tc.tool}
                         </span>
-                        <span className="text-muted truncate flex-1" title={tc.summary}>
+                        <span className="text-muted/75 truncate flex-1" title={tc.summary}>
                           {tc.summary}
                         </span>
                         {tc.result?.explorerUrl && (

@@ -19,7 +19,7 @@ import { useAppStore } from "../../store/useAppStore";
 import { Select, StatusBadge } from "../ui";
 
 interface VerifiedProofState {
-  mode: "live" | "mock";
+  mode: "live";
   orgId: string;
   programId: string;
   sourceUrl: string;
@@ -74,7 +74,6 @@ export function ReclaimVerifyPanel({
 
   const envDefaultLive =
     String((import.meta as any).env?.VITE_ZKTLS_MODE || "").toLowerCase() === "live";
-  const [mode, setMode] = useState<"mock" | "live">(envDefaultLive ? "live" : "mock");
   const [liveConfigured, setLiveConfigured] = useState(envDefaultLive);
   const [conditionMatched, setConditionMatched] = useState(true);
   const [verifying, setVerifying] = useState(false);
@@ -92,9 +91,6 @@ export function ReclaimVerifyPanel({
         if (!active || !data) return;
         if (typeof data.liveConfigured === "boolean") {
           setLiveConfigured(data.liveConfigured);
-        }
-        if (data.defaultMode === "live" && data.liveConfigured) {
-          setMode("live");
         }
       })
       .catch(() => {});
@@ -114,7 +110,7 @@ export function ReclaimVerifyPanel({
         body: JSON.stringify({
           sourceUrl,
           conditionHashHex: rule.conditionHashHex,
-          mode,
+          mode: "live",
         }),
       }).catch(() => null);
 
@@ -131,7 +127,7 @@ export function ReclaimVerifyPanel({
       showToast({
         variant: "success",
         title: "Reclaim zkTLS Proof Verified",
-        message: `Generated ${verified.mode === "live" ? "live zkFetch" : "mirror"} proof bound to ${PERP_PM_RESOLVER_PROGRAM_ID.slice(0, 8)}...`,
+        message: `Generated live zkFetch proof bound to ${PERP_PM_RESOLVER_PROGRAM_ID.slice(0, 8)}...`,
       });
     } catch (err: any) {
       setError(err?.message || "Failed to generate Reclaim zkTLS proof");
@@ -242,21 +238,11 @@ export function ReclaimVerifyPanel({
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-[11px] text-muted">Verification Mode</label>
-              <Select
-                value={mode}
-                onChange={setMode}
-                options={[
-                  { value: "mock", label: "Mirror Proof (0 zkFetch quota)" },
-                  {
-                    value: "live",
-                    label: liveConfigured
-                      ? "Live zkFetch (@reclaimprotocol/zk-fetch)"
-                      : "Live zkFetch (configure .env)",
-                    disabled: !liveConfigured,
-                  },
-                ]}
-                className="w-full py-2"
-              />
+              <div className="flex h-[34px] items-center rounded-lg border border-border bg-surface px-3 text-xs text-ink">
+                {liveConfigured
+                  ? "Live zkFetch (@reclaimprotocol/zk-fetch)"
+                  : "Live zkFetch (configure Reclaim API keys)"}
+              </div>
             </div>
             <div>
               <label className="mb-1 block text-[11px] text-muted">Attested Outcome</label>
@@ -275,7 +261,7 @@ export function ReclaimVerifyPanel({
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              disabled={verifying}
+              disabled={verifying || !liveConfigured}
               onClick={handleVerifyProof}
               className="cursor-pointer rounded-lg border border-mint/60 bg-mint/15 px-3.5 py-2 text-xs font-semibold text-mint hover:bg-mint/25 disabled:opacity-50"
             >

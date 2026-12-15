@@ -5,9 +5,9 @@ import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { useWallet } from "@solana/wallet-adapter-react";
 import { randomU48 } from "@pm-amm/sdk";
 import { PERP_PM_RESOLVER_PROGRAM_ID, PM_AMM_COLLATERAL_MINT, PM_AMM_PROGRAM_ID, RECLAIM_ORG_ID } from "../../config";
+import { fetchCoinGeckoCatalog, fetchCoinGeckoSpotPrices, type CoinGeckoMarketAsset } from "../../lib/coingecko";
 import { assertProgramsExecutable } from "../../lib/programGuards";
 import { InsufficientTradingSolError, MIN_INITIAL_LIQUIDITY_USDC } from "../../lib/pmAmmExec";
-import { fetchVelocityOraclePrice } from "../../lib/velocity-perps";
 import {
   useCreatePredictionMarketMutation,
   useTopUpTradingSolMutation,
@@ -17,8 +17,7 @@ import { isSurfpoolRpc } from "../../lib/tradingAccount";
 import { useTradingSessionGate } from "../../hooks/useTradingSessionGate";
 import {
   buildCreateEventMarketTx,
-  buildCreateVelocityMarketTx,
-  type VelocityRuleAsset,
+  buildCreateTreaOracleMarketTx,
 } from "../../lib/trea-hedge";
 
 interface CreatePredictionMarketModalProps {
@@ -29,11 +28,24 @@ interface CreatePredictionMarketModalProps {
   onCreated: (marketPda: string) => void;
 }
 
-type MarketTypeTab = "velocity" | "event";
+type MarketTypeTab = "crypto" | "stock" | "event";
 
-const MIN_USER_EXPIRY_SECS = 3600; // Lock < 1H (e.g. 5m) slots exclusively for keeper rolling markets
+type CryptoAsset = "SOL" | "BTC" | "ETH";
+type StockTicker = "NVDA" | "TSLA" | "AAPL";
+
+const STOCK_MARKET_PRESETS: Record<
+  StockTicker,
+  { symbol: StockTicker; name: string; cgId: string }
+> = {
+  NVDA: { symbol: "NVDA", name: "NVIDIA xStock", cgId: "nvidia-xstock" },
+  TSLA: { symbol: "TSLA", name: "Tesla xStock", cgId: "tesla-xstock" },
+  AAPL: { symbol: "AAPL", name: "Apple xStock", cgId: "apple-xstock" },
+};
+
+const MIN_USER_EXPIRY_SECS = 305; // On-chain pm-AMM minimum duration is 300s (5m)
 
 const EXPIRY_PRESETS = [
+  { label: "5m", secs: 305 },
   { label: "1H", secs: 3600 },
   { label: "24H", secs: 86400 },
   { label: "7D", secs: 7 * 86400 },
@@ -55,13 +67,13 @@ function formatDurationCompact(secs: number): string {
   return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
 }
 
-const FALLBACK_SPOT: Record<VelocityRuleAsset, number> = {
-  SOL: 150,
-  BTC: 95000,
-  ETH: 3400,
+const ASSET_TO_CG_ID: Record<CryptoAsset, string> = {
+  SOL: "solana",
+  BTC: "bitcoin",
+  ETH: "ethereum",
 };
 
-const ASSET_OPTIONS: Array<{ value: VelocityRuleAsset; label: string; icon: React.ReactNode }> = [
+const ASSET_OPTIONS: Array<{ value: CryptoAsset; label: string; icon: React.ReactNode }> = [
   { value: "SOL", label: "SOL", icon: <TokenBadge symbol="sol" size={16} /> },
   { value: "BTC", label: "BTC", icon: <TokenBadge symbol="btc" size={16} /> },
   { value: "ETH", label: "ETH", icon: <TokenBadge symbol="eth" size={16} /> },
@@ -122,11 +134,15 @@ function CreatePredictionMarketDialog({
 }: Omit<CreatePredictionMarketModalProps, "open">) {
   const wallet = useWallet();
   const { gateState, openConnectWallet, openEstablishModal } = useTradingSessionGate();
-  const [tab, setTab] = useState<MarketTypeTab>("velocity");
-  const [asset, setAsset] = useState<VelocityRuleAsset>("SOL");
+  const [catalog, setCatalog] = useState<CoinGeckoMarketAsset[]>([]);
+  const [selectedCryptoCgId, setSelectedCryptoCgId] = useState<string>("solana");
+  const [selectedStockCgId, setSelectedStockCgId] = useState<string>("nvidia-xstock");
+
+  const [tab, setTab] = useState<MarketTypeTab>("crypto");
+  const [asset, setAsset] = useState<string>("SOL");
   const [spotPrice, setSpotPrice] = useState<number | null>(null);
   const [isGreaterOrEqual, setIsGreaterOrEqual] = useState<boolean>(true);
-  const [targetPrice, setTargetPrice] = useState<string>(() => formatPriceInput(FALLBACK_SPOT.SOL));
+  const [targetPrice, setTargetPrice] = useState<string>("");
   const [offsetPctInput, setOffsetPctInput] = useState<string>("0");
   const [priceEditedManually, setPriceEditedManually] = useState<boolean>(false);
   const [expiryMode, setExpiryMode] = useState<"preset" | "custom">("preset");
@@ -143,37 +159,112 @@ function CreatePredictionMarketDialog({
   const [responseMatch, setResponseMatch] = useState<string>(EVENT_CATALYST_PRESETS[0].responseMatch);
   const [eventYesOnMatch, setEventYesOnMatch] = useState<boolean>(true);
 
+  const [stockTicker, setStockTicker] = useState<string>("NVDAX");
+  const [stockTargetPrice, setStockTargetPrice] = useState<string>("125");
+  const [stockGreaterOrEqual, setStockGreaterOrEqual] = useState<boolean>(true);
+  const [stockSpotUsd, setStockSpotUsd] = useState<number | null>(null);
+
   const [needsSolTopUp, setNeedsSolTopUp] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    fetchVelocityOraclePrice(connection, asset)
-      .then((priceUsd) => {
-        if (!cancelled && priceUsd != null && priceUsd > 0) {
-          setSpotPrice(priceUsd);
-          if (!priceEditedManually) {
-            const pct = Number(offsetPctInput) || 0;
-            setTargetPrice(formatPriceInput(priceUsd * (1 + pct / 100)));
-          }
-        }
+    fetchCoinGeckoCatalog()
+      .then((items) => {
+        if (!cancelled && items.length > 0) setCatalog(items);
       })
-      .catch(() => {
-        if (!cancelled) setSpotPrice(null);
-      });
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [connection, asset, priceEditedManually, offsetPctInput]);
+  }, []);
 
-  const activeSpot = spotPrice ?? FALLBACK_SPOT[asset];
+  const cryptoCatalog = useMemo(() => {
+    const fromCg = catalog.filter((c) => c.category === "CRYPTO");
+    if (fromCg.length > 0) return fromCg;
+    return (Object.keys(ASSET_TO_CG_ID) as CryptoAsset[]).map((sym) => ({
+      id: ASSET_TO_CG_ID[sym],
+      symbol: sym,
+      name: sym,
+      image: "",
+      currentPrice: null,
+      marketCapRank: null,
+      priceChange24hPct: null,
+      category: "CRYPTO" as const,
+    }));
+  }, [catalog]);
 
-  const handleSelectAsset = (nextAsset: VelocityRuleAsset) => {
-    setAsset(nextAsset);
-    setSpotPrice(null);
+  const stockCatalog = useMemo(() => {
+    const fromCg = catalog.filter((c) => c.category === "STOCK");
+    if (fromCg.length > 0) return fromCg;
+    return (Object.keys(STOCK_MARKET_PRESETS) as StockTicker[]).map((sym) => ({
+      id: STOCK_MARKET_PRESETS[sym].cgId,
+      symbol: sym,
+      name: STOCK_MARKET_PRESETS[sym].name,
+      image: "",
+      currentPrice: null,
+      marketCapRank: null,
+      priceChange24hPct: null,
+      category: "STOCK" as const,
+    }));
+  }, [catalog]);
+
+  const selectedCryptoItem = useMemo(
+    () => cryptoCatalog.find((c) => c.id === selectedCryptoCgId) ?? cryptoCatalog[0],
+    [cryptoCatalog, selectedCryptoCgId]
+  );
+
+  const selectedStockItem = useMemo(
+    () => stockCatalog.find((c) => c.id === selectedStockCgId) ?? stockCatalog[0],
+    [stockCatalog, selectedStockCgId]
+  );
+
+  useEffect(() => {
+    if (selectedCryptoItem) {
+      setAsset(selectedCryptoItem.symbol);
+      if (selectedCryptoItem.currentPrice && selectedCryptoItem.currentPrice > 0) {
+        setSpotPrice(selectedCryptoItem.currentPrice);
+        if (!priceEditedManually) {
+          const pct = Number(offsetPctInput) || 0;
+          setTargetPrice(formatPriceInput(selectedCryptoItem.currentPrice * (1 + pct / 100)));
+        }
+      }
+    }
+  }, [selectedCryptoItem, priceEditedManually, offsetPctInput]);
+
+  useEffect(() => {
+    if (tab !== "stock") return;
+    if (selectedStockItem?.currentPrice && selectedStockItem.currentPrice > 0) {
+      setStockSpotUsd(selectedStockItem.currentPrice);
+      return;
+    }
+    let cancelled = false;
+    fetchCoinGeckoSpotPrices()
+      .then((cgMap) => {
+        if (cancelled) return;
+        const px = cgMap[stockTicker];
+        if (px && Number.isFinite(px) && px > 0) {
+          setStockSpotUsd(px);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, stockTicker, selectedStockItem]);
+
+  const activeSpot = spotPrice ?? selectedCryptoItem?.currentPrice ?? 0;
+
+  const handleSelectAsset = (nextCgId: string) => {
+    const nextItem = cryptoCatalog.find((c) => c.id === nextCgId);
+    setSelectedCryptoCgId(nextCgId);
+    setAsset(nextItem?.symbol ?? nextCgId.toUpperCase());
+    setSpotPrice(nextItem?.currentPrice ?? null);
     setPriceEditedManually(false);
     setOffsetPctInput("0");
-    setTargetPrice(formatPriceInput(FALLBACK_SPOT[nextAsset]));
+    if (nextItem?.currentPrice) {
+      setTargetPrice(formatPriceInput(nextItem.currentPrice));
+    }
   };
 
   const handleTargetPriceChange = (raw: string) => {
@@ -210,12 +301,16 @@ function CreatePredictionMarketDialog({
 
   const generatedVelocityTitle = useMemo(() => {
     const priceNum = Number(targetPrice) || 0;
-    const op = isGreaterOrEqual ? ">=" : "<";
-    const horizon =
+    const rawHorizon =
       expiryMode === "preset"
         ? EXPIRY_PRESETS.find((p) => p.secs === expirySecs)?.label ?? formatDurationCompact(expirySecs)
         : formatDurationCompact(Math.max(MIN_USER_EXPIRY_SECS, resolvedExpirySecs));
-    return `${asset} ${op} $${priceNum.toLocaleString("en-US")} (${horizon})`.slice(0, 64);
+    const horizon = rawHorizon
+      .replace(/(\d+)\s*m$/i, "$1-min")
+      .replace(/(\d+)\s*h$/i, "$1-hr")
+      .replace(/(\d+)\s*d$/i, "$1-day");
+    const modeLabel = isGreaterOrEqual ? "up/down" : "below";
+    return `${asset} ${horizon} ${modeLabel} · $${priceNum.toLocaleString("en-US")} target`.slice(0, 62);
   }, [asset, isGreaterOrEqual, targetPrice, expiryMode, expirySecs, resolvedExpirySecs]);
 
   const handleTopUpSol = async () => {
@@ -246,7 +341,7 @@ function CreatePredictionMarketDialog({
     }
 
     if (resolvedExpirySecs < MIN_USER_EXPIRY_SECS) {
-      setError("User-created markets require an expiry of at least 1 hour from now.");
+      setError("Markets require an expiry of at least 5 minutes from now.");
       return;
     }
 
@@ -264,12 +359,12 @@ function CreatePredictionMarketDialog({
       const collateralMint = new PublicKey(PM_AMM_COLLATERAL_MINT);
 
       let built: { tx: { instructions: any[] }; marketPda: PublicKey };
-      if (tab === "velocity") {
+      if (tab === "crypto") {
         const target = Number(targetPrice);
         if (!Number.isFinite(target) || target <= 0) {
           throw new Error("Target price must be greater than 0.");
         }
-        built = await buildCreateVelocityMarketTx({
+        built = await buildCreateTreaOracleMarketTx({
           connection,
           payer: signer.publicKey,
           collateralMint,
@@ -277,10 +372,33 @@ function CreatePredictionMarketDialog({
           expiry,
           name: generatedVelocityTitle,
           initialPriceBps: 5000,
-          asset,
+          cgId: selectedCryptoItem?.id || "solana",
           targetPriceUsd: target,
           isGreaterOrEqual,
-          initialLiquidityUsdc: l0,
+        });
+      } else if (tab === "stock") {
+        const target = Number(stockTargetPrice);
+        if (!Number.isFinite(target) || target <= 0) {
+          throw new Error("Stock target price must be greater than 0.");
+        }
+        const horizon =
+          expiryMode === "preset"
+            ? EXPIRY_PRESETS.find((p) => p.secs === expirySecs)?.label ?? formatDurationCompact(expirySecs)
+            : formatDurationCompact(Math.max(MIN_USER_EXPIRY_SECS, resolvedExpirySecs));
+        const op = stockGreaterOrEqual ? ">=" : "<";
+        const stockSym = selectedStockItem?.symbol || stockTicker;
+        const stockTitle = `${stockSym} ${op} $${target.toLocaleString("en-US")} (${horizon})`.slice(0, 64);
+        built = await buildCreateTreaOracleMarketTx({
+          connection,
+          payer: signer.publicKey,
+          collateralMint,
+          marketId,
+          expiry,
+          name: stockTitle,
+          initialPriceBps: 5000,
+          cgId: selectedStockItem?.id || "nvidia-xstock",
+          targetPriceUsd: target,
+          isGreaterOrEqual: stockGreaterOrEqual,
         });
       } else {
         if (!eventQuestion.trim()) {
@@ -362,14 +480,26 @@ function CreatePredictionMarketDialog({
         onChange={setTab}
         items={[
           {
-            value: "velocity",
+            value: "crypto",
             label: (
               <>
                 <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                   <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                   <path d="m9 12 2 2 4-4" />
                 </svg>
-                Price Threshold (Velocity)
+                Crypto (CoinGecko)
+              </>
+            ),
+          },
+          {
+            value: "stock",
+            label: (
+              <>
+                <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                  <path d="M3 3v18h18" />
+                  <path d="m19 9-5 5-4-4-3 3" />
+                </svg>
+                Stock (CoinGecko)
               </>
             ),
           },
@@ -381,7 +511,7 @@ function CreatePredictionMarketDialog({
                   <circle cx="12" cy="12" r="10" />
                   <path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
                 </svg>
-                Event Catalyst (zkTLS)
+                Event (zkTLS)
               </>
             ),
           },
@@ -389,14 +519,24 @@ function CreatePredictionMarketDialog({
       />
 
       <form onSubmit={handleCreate} className="mt-4 flex flex-col gap-3.5 text-xs">
-        {tab === "velocity" ? (
+        {tab === "crypto" ? (
           <>
             <div>
-              <label className="mb-1.5 block text-[11px] font-medium text-muted">Asset</label>
+              <label className="mb-1.5 block text-[11px] font-medium text-muted">
+                Asset (Top {cryptoCatalog.length} CoinGecko)
+              </label>
               <Select
-                value={asset}
+                value={selectedCryptoItem?.id || selectedCryptoCgId}
                 onChange={handleSelectAsset}
-                options={ASSET_OPTIONS}
+                options={cryptoCatalog.map((c) => ({
+                  value: c.id,
+                  label: `${c.symbol} · ${c.name}`,
+                  icon: c.image ? (
+                    <img src={c.image} alt={c.symbol} className="h-4 w-4 rounded-full object-cover" />
+                  ) : (
+                    <TokenBadge symbol={c.symbol.toLowerCase()} size={16} />
+                  ),
+                }))}
                 className="w-full py-2"
               />
             </div>
@@ -451,6 +591,81 @@ function CreatePredictionMarketDialog({
                   </span>
                 </div>
               </div>
+            </div>
+          </>
+        ) : tab === "stock" ? (
+          <>
+            <div>
+              <label className="mb-1.5 block text-[11px] font-medium text-muted">
+                Tokenized Stock ({stockCatalog.length} xStocks · CoinGecko)
+              </label>
+              <Select
+                value={selectedStockItem?.id || selectedStockCgId}
+                onChange={(nextCgId) => {
+                  const next = stockCatalog.find((s) => s.id === nextCgId);
+                  setSelectedStockCgId(nextCgId);
+                  setStockTicker(next?.symbol ?? nextCgId.toUpperCase());
+                  setStockSpotUsd(next?.currentPrice ?? null);
+                  if (next?.currentPrice) {
+                    setStockTargetPrice(formatPriceInput(next.currentPrice));
+                  }
+                }}
+                options={stockCatalog.map((s) => ({
+                  value: s.id,
+                  label: `${s.symbol} · ${s.name}`,
+                  icon: s.image ? (
+                    <img src={s.image} alt={s.symbol} className="h-4 w-4 rounded-full object-cover" />
+                  ) : (
+                    <TokenBadge symbol={s.symbol.toLowerCase()} size={16} />
+                  ),
+                }))}
+                className="w-full py-2"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1.5 block text-[11px] font-medium text-muted">Condition</label>
+                <Select
+                  value={stockGreaterOrEqual ? "gte" : "lt"}
+                  onChange={(val) => setStockGreaterOrEqual(val === "gte")}
+                  options={[
+                    { value: "gte", label: ">= At or Above Target" },
+                    { value: "lt", label: "< Below Target" },
+                  ]}
+                  className="w-full py-2"
+                />
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-medium text-muted">Target Price ($)</label>
+                  <span className="font-mono text-[10.5px] text-mint">
+                    Spot ${(stockSpotUsd ?? selectedStockItem?.currentPrice ?? 125).toFixed(2)}
+                  </span>
+                </div>
+                <Input
+                  type="number"
+                  step="any"
+                  min="0.01"
+                  value={stockTargetPrice}
+                  onChange={(e) => setStockTargetPrice(e.target.value)}
+                  className="py-2 font-mono"
+                  required
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-[10.5px] text-muted">
+              <span>Oracle: TreaOracleFeed (CoinGecko Pull · On-chain)</span>
+              <a
+                href="https://www.coingecko.com/en/api"
+                target="_blank"
+                rel="noreferrer"
+                className="text-mint hover:underline"
+              >
+                Data by CoinGecko
+              </a>
             </div>
           </>
         ) : (
@@ -585,10 +800,10 @@ function CreatePredictionMarketDialog({
 
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <label className="text-[11px] font-medium text-muted">Expiry Horizon (min 1H)</label>
+            <label className="text-[11px] font-medium text-muted">Expiry Horizon (min 5m)</label>
             <span className={`font-mono text-[10.5px] ${resolvedExpirySecs < MIN_USER_EXPIRY_SECS ? "text-red" : "text-muted"}`}>
               {resolvedExpirySecs < MIN_USER_EXPIRY_SECS
-                ? "Min 1H required"
+                ? "Min 5m required"
                 : `Expires in ${formatDurationCompact(resolvedExpirySecs)}`}
             </span>
           </div>

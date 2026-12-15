@@ -16,6 +16,7 @@ import {
   marketState,
   quoteSwap,
 } from "../lib/predictive";
+import { inferBadgeSymbol } from "../lib/outcomeCategories";
 import { pmAmmKeys } from "../lib/queryKeys";
 import {
   useChainNowQuery,
@@ -36,7 +37,6 @@ import { OutcomeProbabilityChartSkeleton } from "../components/outcomes/OutcomeP
 import { OutcomeTradeCard } from "../components/outcomes/OutcomeTradeCard";
 import { OutcomeTradeCardSkeleton } from "../components/outcomes/OutcomeTradeCard.skeleton";
 import { ReclaimVerifyPanel } from "../components/outcomes/ReclaimVerifyPanel";
-import { buildPlaceConditionalOrderTx } from "../lib/trea-core";
 import { deriveResolverAuthorityPda } from "../lib/trea-hedge";
 import { Button, EmptyState, StatusBadge } from "../components/ui";
 import { PageContainer } from "../components/layout/PageContainer";
@@ -46,16 +46,6 @@ interface OutcomeDetailViewProps {
   marketId: string;
   initialSide?: "yes" | "no";
   onBack: () => void;
-}
-
-function inferBadgeSymbol(title: string): string {
-  const upper = title.toUpperCase();
-  if (upper.includes("BTC")) return "btc";
-  if (upper.includes("ETH")) return "eth";
-  if (upper.includes("NVDA")) return "nvda";
-  if (upper.includes("TSLA")) return "tsla";
-  if (upper.includes("AAPL")) return "aapl";
-  return "sol";
 }
 
 export function OutcomeDetailView({
@@ -79,7 +69,7 @@ export function OutcomeDetailView({
   const { data: market = null, isLoading: loading } = usePmAmmMarketDetailQuery(client, marketId);
   const { data: marketRule = null } = usePmAmmMarketRuleQuery(connection, marketId);
   const { data: rawMarkets = [] } = usePmAmmMarketsQuery(client);
-  const { data: chainNow } = useChainNowQuery(connection, { refetchInterval: 15_000 });
+  const { data: chainNow } = useChainNowQuery(connection, { refetchInterval: 30_000 });
   const allMarkets = useMemo(
     () => rawMarkets.filter((m) => m.publicKey.toBase58() !== marketId).slice(0, 4),
     [rawMarkets, marketId]
@@ -344,7 +334,13 @@ export function OutcomeDetailView({
                     : "LIVE"}
               </StatusBadge>
               <StatusBadge variant={marketRule?.ruleKind === 2 ? "amber" : "mint"}>
-                {marketRule?.ruleKind === 2 ? "zkTLS Proof" : "Velocity Oracle"}
+                {marketRule?.ruleKind === 2
+                  ? "zkTLS Proof"
+                  : marketRule?.ruleKind === 3
+                  ? "TreaOracle (CoinGecko)"
+                  : marketRule?.ruleKind === 1
+                  ? "Velocity Oracle"
+                  : "Pyth Oracle"}
               </StatusBadge>
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-muted">
@@ -598,38 +594,11 @@ export function OutcomeDetailView({
                 return;
               }
               if (opts?.orderType === "Limit") {
-                if (submitting) return;
-                setLimitSubmitting(true);
-                try {
-                  const activeKp = await resolveActiveTradingKeypair();
-                  await assertTradingAccountSolBalance(connection, activeKp.publicKey, 5_000_000);
-                  const tx = await buildPlaceConditionalOrderTx({
-                    connection,
-                    owner: activeKp.publicKey,
-                    orderId: BigInt(Date.now()),
-                    orderType: "limit",
-                    side: side === "yes" ? "long" : "short",
-                    sizeLamports: BigInt(Math.max(10_000_000, Math.round(amountMusdc * 1_000_000))),
-                    triggerPriceUsd: (opts.limitCents ?? yesPct) / 100,
-                    executeImmediately: false,
-                  });
-                  const sig = await signAndSendTxWithKeypair(connection, tx, activeKp);
-                  showToast({
-                    variant: "success",
-                    title: "Limit Outcome Order Placed",
-                    message: `Placed ${side.toUpperCase()} Limit @ ${(opts.limitCents ?? yesPct).toFixed(1)}¢ on-chain.`,
-                    explorerUrl: getExplorerTxUrl(sig),
-                  });
-                  await invalidatePmAmm();
-                } catch (err: any) {
-                  showToast({
-                    variant: "error",
-                    title: "Limit Order Failed",
-                    message: err?.message || "Failed to place limit order",
-                  });
-                } finally {
-                  setLimitSubmitting(false);
-                }
+                showToast({
+                  variant: "info",
+                  title: "Limit Order",
+                  message: "Use Market Swap on pm-AMM or set a resting limit order on /trade.",
+                });
                 return;
               }
               await handleBuy();

@@ -1,5 +1,3 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
@@ -17,6 +15,7 @@ const ALLOWED_PREFIXES = [
   "/derivatives",
   "/onchain/wallets/",
   "/onchain/networks/solana/",
+  "/onchain/search/",
 ];
 
 function isSafePath(path: string): boolean {
@@ -66,20 +65,6 @@ Deno.serve(async (req) => {
 
     const data = await res.json().catch(() => ({}));
     const callId = `cg-${crypto.randomUUID().slice(0, 8)}`;
-
-    const supabaseUrl = Deno.env.get("SUPABASE_URL");
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-    if (supabaseUrl && serviceKey) {
-      const sb = createClient(supabaseUrl, serviceKey);
-      await sb.from("api_call_logs").insert({
-        id: callId,
-        provider: "coingecko",
-        endpoint: cgPath,
-        query_params: params,
-        http_status: res.status,
-        response_excerpt: Array.isArray(data) ? data.slice(0, 5) : data,
-      });
-    }
 
     return new Response(
       JSON.stringify({ callId, status: res.status, endpoint: cgPath, data }),

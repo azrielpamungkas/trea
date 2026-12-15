@@ -1,13 +1,11 @@
 import { useEffect, useState } from "react";
 import { getActiveRpcPreset, RPC_PRESETS, setActiveRpcPreset, SOLANA_RPC_URL } from "../config";
-import { useAppStore } from "../store/useAppStore";
 import { CoinGeckoAttribution, Select } from "./ui";
 
 type RpcHealth = "checking" | "online" | "offline";
 
 export function RpcStatusBar() {
   const active = getActiveRpcPreset();
-  const cgAnchor = useAppStore((s) => s.cgAnchor);
   const [health, setHealth] = useState<RpcHealth>("checking");
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
 
@@ -20,7 +18,7 @@ export function RpcStatusBar() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot" }),
-          signal: AbortSignal.timeout(4000),
+          signal: AbortSignal.timeout(8000),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = (await res.json()) as { result?: number; error?: unknown };
@@ -40,7 +38,7 @@ export function RpcStatusBar() {
     checkRpc();
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") checkRpc();
-    }, 30000);
+    }, 45000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -88,26 +86,9 @@ export function RpcStatusBar() {
         className="px-1.5 py-0.5 font-medium text-mint"
       />
       </div>
-      {cgAnchor && (
-        <div className="hidden items-center gap-2.5 px-3 py-1.5 font-mono text-[10.5px] tabular-nums sm:flex">
-          <span className="text-muted">
-            CG Anchor ({cgAnchor.asset}){" "}
-            <strong className="font-semibold text-ink">${cgAnchor.spotPrice.toFixed(2)}</strong>
-          </span>
-          {cgAnchor.basisPct !== null && (
-            <span
-              className={
-                Math.abs(cgAnchor.basisPct) >= 0.35 ? "font-semibold text-amber" : "text-mint"
-              }
-            >
-              {cgAnchor.basisPct >= 0 ? "+" : ""}
-              {cgAnchor.basisPct.toFixed(2)}% basis
-            </span>
-          )}
-          <span className="h-3 w-px bg-border" />
-          <CoinGeckoAttribution prefix="Data provided by" className="font-sans" />
-        </div>
-      )}
+      <div className="hidden items-center px-3 py-1.5 sm:flex">
+        <CoinGeckoAttribution prefix="Data provided by" className="font-sans" />
+      </div>
     </div>
   );
 }

@@ -140,9 +140,9 @@ describe("isMarketTradeable", () => {
     expect(isMarketTradeable(market({ reserveYes: new BN(0), reserveNo: new BN(0) }), NOW)).toBe(false);
   });
 
-  it("rejects reserves at or below the 1 USDC dust threshold", () => {
-    expect(isMarketTradeable(market({ reserveYes: q(1_000_000) }), NOW)).toBe(false);
-    expect(isMarketTradeable(market({ reserveYes: q(1_000_001) }), NOW)).toBe(true);
+  it("rejects reserves at or below the 0.1 USDC dust threshold", () => {
+    expect(isMarketTradeable(market({ reserveYes: q(100_000) }), NOW)).toBe(false);
+    expect(isMarketTradeable(market({ reserveYes: q(100_001) }), NOW)).toBe(true);
   });
 });
 

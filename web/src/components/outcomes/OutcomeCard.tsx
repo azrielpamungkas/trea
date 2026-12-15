@@ -1,7 +1,9 @@
 import React from "react";
 import { TokenBadge } from "../ui/Icons";
 import { Badge, Card, TokenBadgeCard } from "../ui";
+import { OutcomePickButton } from "./OutcomePickButton";
 import { decodeMarketName, marketState, type MarketListItem } from "../../lib/predictive";
+import { inferBadgeSymbol } from "../../lib/outcomeCategories";
 
 interface OutcomeCardProps {
   market: MarketListItem;
@@ -9,16 +11,6 @@ interface OutcomeCardProps {
   isSelected?: boolean;
   onSelect: () => void;
   onPickOutcome?: (outcome: "yes" | "no") => void;
-}
-
-function inferBadgeSymbol(title: string): string {
-  const upper = title.toUpperCase();
-  if (upper.includes("BTC")) return "btc";
-  if (upper.includes("ETH")) return "eth";
-  if (upper.includes("NVDA")) return "nvda";
-  if (upper.includes("TSLA")) return "tsla";
-  if (upper.includes("AAPL")) return "aapl";
-  return "sol";
 }
 
 export const OutcomeCard: React.FC<OutcomeCardProps> = ({
@@ -29,7 +21,8 @@ export const OutcomeCard: React.FC<OutcomeCardProps> = ({
   onPickOutcome,
 }) => {
   const st = marketState(market.account, chainNow);
-  const title = decodeMarketName(market.account.name as any, market.publicKey.toBase58());
+  const addr = market.publicKey.toBase58();
+  const title = decodeMarketName(market.account.name as any, addr);
   const yesPct = Math.max(1, Math.min(99, Math.round(st.price * 100)));
   const noPct = 100 - yesPct;
   const yesMult = st.price > 0.01 ? 1 / st.price : 99;
@@ -39,6 +32,9 @@ export const OutcomeCard: React.FC<OutcomeCardProps> = ({
 
   return (
     <Card
+      data-component="CardOutcome"
+      data-entity-id={addr}
+      data-testid={`outcome-card-${addr}`}
       onClick={onSelect}
       variant="card"
       className={`flex cursor-pointer flex-col justify-between gap-3.5 p-4 transition-colors duration-150 ${
@@ -89,17 +85,16 @@ export const OutcomeCard: React.FC<OutcomeCardProps> = ({
             <span className="font-mono text-xs text-muted">
               {yesMult.toFixed(2)}x
             </span>
-            <button
-              type="button"
+            <OutcomePickButton
+              side="yes"
+              pct={yesPct}
+              mult={yesMult}
               onClick={(e) => {
                 e.stopPropagation();
                 onSelect();
                 onPickOutcome?.("yes");
               }}
-              className="w-[72px] cursor-pointer rounded-lg border border-mint/40 bg-mint/10 py-1.5 font-mono text-xs font-semibold text-mint transition-colors hover:bg-mint/20"
-            >
-              {yesPct}%
-            </button>
+            />
           </div>
         </div>
 
@@ -115,17 +110,16 @@ export const OutcomeCard: React.FC<OutcomeCardProps> = ({
             <span className="font-mono text-xs text-muted">
               {noMult.toFixed(2)}x
             </span>
-            <button
-              type="button"
+            <OutcomePickButton
+              side="no"
+              pct={noPct}
+              mult={noMult}
               onClick={(e) => {
                 e.stopPropagation();
                 onSelect();
                 onPickOutcome?.("no");
               }}
-              className="w-[72px] cursor-pointer rounded-lg border border-mint/40 bg-mint/15 py-1.5 font-mono text-xs font-semibold text-mint transition-colors hover:bg-mint/25"
-            >
-              {noPct}%
-            </button>
+            />
           </div>
         </div>
       </div>

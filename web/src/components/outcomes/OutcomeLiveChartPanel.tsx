@@ -1,7 +1,6 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { Connection } from "@solana/web3.js";
-import { subscribePythProxyStream } from "../../lib/multi-price";
-import { fetchVelocityOraclePrice } from "../../lib/velocity-perps";
+import { fetchCoinGeckoSpotPrices } from "../../lib/coingecko";
 import type { MarketRuleInfo } from "../../lib/trea-hedge";
 import { OutcomeProbabilityChart } from "./OutcomeProbabilityChart";
 
@@ -84,7 +83,10 @@ export function OutcomeLiveChartPanel({
   onSelectSide,
   rule,
 }: OutcomeLiveChartPanelProps) {
-  const isPriceMarket = rule?.ruleKind === 1 && rule.asset != null && rule.targetPriceUsd != null;
+  const isPriceMarket =
+    (rule?.ruleKind === 1 || (rule?.ruleKind === 3 && !rule?.cgId?.startsWith("event:"))) &&
+    (rule.asset != null || rule.cgId != null) &&
+    rule.targetPriceUsd != null;
   const asset = rule?.asset ?? null;
   const targetPrice = rule?.targetPriceUsd ?? 0;
   const isGte = rule?.isGreaterOrEqual ?? true;
@@ -108,12 +110,19 @@ export function OutcomeLiveChartPanel({
     return () => clearInterval(timer);
   }, [endTs]);
 
-  // Seed initial oracle price + subscribe to live Pyth SSE stream for Velocity Price markets
+  // Seed initial CoinGecko spot price + poll every 5s for Price markets
   useEffect(() => {
     if (!isPriceMarket || !asset) {
       setPoints([]);
       return;
     }
+
+    const cgIdMap: Record<string, string> = {
+      SOL: "solana",
+      BTC: "bitcoin",
+      ETH: "ethereum",
+    };
+    const cgId = cgIdMap[asset.toUpperCase()] ?? asset.toLowerCase();
 
     let cancelled = false;
     setPoints([]);
@@ -126,45 +135,38 @@ export function OutcomeLiveChartPanel({
       });
     };
 
-    fetchVelocityOraclePrice(connection, asset)
-      .then((initialPrice) => {
-        if (!cancelled && initialPrice && initialPrice > 0) {
-          const nowMs = Date.now();
-          // Seed 12 baseline points so the live line renders immediately across the canvas
-          const seeded: PricePoint[] = Array.from({ length: 12 }, (_, idx) => ({
-            tsMs: nowMs - (11 - idx) * 2000,
-            price: initialPrice,
-          }));
-          setPoints((prev) => (prev.length > 0 ? prev : seeded));
+    const pollPrice = async (seedIfEmpty: boolean) => {
+      try {
+        const map = await fetchCoinGeckoSpotPrices();
+        const sym = asset.toUpperCase();
+        const p = map[sym] ?? map[cgId] ?? null;
+        if (!cancelled && p && p > 0) {
+          setStreamConnected(true);
+          if (seedIfEmpty) {
+            const nowMs = Date.now();
+            const seeded: PricePoint[] = Array.from({ length: 12 }, (_, idx) => ({
+              tsMs: nowMs - (11 - idx) * 2000,
+              price: p,
+            }));
+            setPoints((prev) => (prev.length > 0 ? prev : seeded));
+          } else {
+            pushPoint(p, Date.now());
+          }
         }
-      })
-      .catch(() => {});
+      } catch {
+        // ignore transient errors
+      }
+    };
 
-    const unsubscribe = subscribePythProxyStream(
-      [asset],
-      (tick) => {
-        if (tick.asset === asset) {
-          pushPoint(tick.price, Date.now());
-        }
-      },
-      setStreamConnected
-    );
-
-    // Fallback oracle poll every 4s if SSE is unavailable (e.g. local Surfpool without Supabase env)
+    void pollPrice(true);
     const fallbackPoll = setInterval(() => {
-      fetchVelocityOraclePrice(connection, asset)
-        .then((p) => {
-          if (p && p > 0) pushPoint(p, Date.now());
-        })
-        .catch(() => {});
-    }, 4000);
-
+      void pollPrice(false);
+    }, 5000);
     return () => {
       cancelled = true;
-      unsubscribe();
       clearInterval(fallbackPoll);
     };
-  }, [connection, isPriceMarket, asset, marketAddress]);
+  }, [isPriceMarket, asset, marketAddress]);
 
   const secsLeft = Math.max(0, endTs - nowSec);
   const isExpired = secsLeft <= 0;
@@ -454,7 +456,6 @@ export function OutcomeLiveChartPanel({
                 {openInterestUsd.toLocaleString("en-US", { maximumFractionDigits: 0 })} OI
               </span>
               <span>
-                Source: Velocity Oracle &amp; Pyth Network ·{" "}
                 <span className={isWinningCondition ? "text-mint font-medium" : "text-red font-medium"}>
                   Currently {isWinningCondition ? "YES" : "NO"} side
                 </span>

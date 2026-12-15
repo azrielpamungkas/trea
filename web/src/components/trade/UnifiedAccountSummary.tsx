@@ -7,7 +7,6 @@ interface UnifiedAccountSummaryProps {
   maintenanceMarginUsd?: number;
   leverage?: number;
   usdcBalance?: number;
-  usdtBalance?: number;
 }
 
 export function UnifiedAccountSummary({
@@ -17,7 +16,6 @@ export function UnifiedAccountSummary({
   maintenanceMarginUsd = 0,
   leverage = 0,
   usdcBalance = 0,
-  usdtBalance = 0,
 }: UnifiedAccountSummaryProps) {
   const clamped = Math.max(0, Math.min(100, ratioPct));
   const needleAngle = -90 + (clamped / 100) * 180;
@@ -44,10 +42,10 @@ export function UnifiedAccountSummary({
         </div>
         <div
           className="flex justify-between"
-          title={`USDT ${usdtBalance.toFixed(2)} + USDC ${usdcBalance.toFixed(2)}`}
+          title={`USDC ${usdcBalance.toFixed(2)}`}
         >
           <span className="text-muted">Available USD Balance</span>
-          <span className="text-ink">${(usdcBalance + usdtBalance).toFixed(2)}</span>
+          <span className="text-ink">${usdcBalance.toFixed(2)}</span>
         </div>
         <div className="flex justify-between">
           <span className="text-muted">Portfolio Value</span>

@@ -1,68 +1,84 @@
-# Treasol (Trea DEX) — Cross-Market Liquidation Shield on Solana
+# Treasol (Trea DEX) — Cross-Market Liquidation Shield & On-Chain Perps on Solana
 
-Treasol pairs **Velocity Perpetuals** with **Time-Decaying Gaussian-CDF Prediction Markets (`$PREDICT` pm-AMM)** so traders can protect leveraged perp positions against sudden wick liquidations in a single atomic transaction, with trustless on-chain settlement via **Velocity Oracle** and **Reclaim Protocol zkTLS Ed25519 Proofs**.
+Treasol pairs **on-chain pool-backstopped Perpetuals (`trea_perps` + `trea_pools`)** with **Time-Decaying Gaussian-CDF Prediction Markets (`pm_amm` + `trea_hedge`)** and an **Ed25519 Pull-Quote CoinGecko Oracle (`trea_oracle`)** on Solana Devnet. Traders can hedge leveraged perp positions against sudden wick liquidations in a single atomic transaction, while passive LPs earn yield from perp backstopping and automated pm-AMM market making.
 
-- **Live App:** https://trea.fokas.id
-- **Hosted Surfpool RPC:** `https://rpc.fokas.id` (auto-selected on non-localhost deployments via the **Trea Surfpool Demo** preset)
+- **Cluster:** Solana Devnet (Helius RPC / public Devnet fallback)
+- **On-Chain Proof Transactions (Solana Explorer Devnet):**
+  - `trea_perps` + `trea_pools` + `trea_oracle` Atomic Execution: https://explorer.solana.com/tx/675HRnk36XJF1ksUHRUnvx95dFzwE3Fq9e4Lc34EYEHaoEv1HCTYgLqR32M2Q5h95pCn8vNFmmbbzhvCFeSSKFu7?cluster=devnet
+  - `trea_hedge` Market Rule / Resolution: https://explorer.solana.com/tx/ZsgaDrJJkdo6Q7e6qRfLBhtjV7t3qZQ9ySFMmdMdndyjtZ4xvXHVDod2fuRNEuGmDtkpgrC1bLK85nD44RihKsU?cluster=devnet
+  - `pm_amm` Liquidity / Swap: https://explorer.solana.com/tx/3xBUHXfdCjRJkFbdkdwbjAi1AzDUNsGnwqoKN65pM7ToYH6LLijJ3RA34HVo7NBfzruSRm4fK1ktd6Sfg2wQNSN?cluster=devnet
+
+---
+
+## Hackathon Evolution & Branch History (Built From 1 Dec)
+
+This submission is a major continuation of our **Solana Perps & Prediction Markets Hackathon** project built earlier in the same month:
+- **Previous version on `main`:** The original hackathon codebase is preserved on the `main` branch. To inspect the full set of additions and architectural changes introduced for this track, compare against `main` (`git diff main..HEAD`).
+- **What was built on this branch from 1 Dec onwards:**
+  - **New On-Chain Programs (Solana Devnet):** Replaced legacy Velocity/Surfpool-only Perps and `trea_core` with three newly deployed Anchor programs—`trea_perps` (pool-backstopped isolated-margin Perps + Ed25519 limit intents), `trea_pools` (unified `PerpBackstop`, `OutcomeLP`, `UserStrategy` vaults + `tUSDC` Devnet faucet), and `trea_oracle` (Ed25519 CoinGecko pull-oracle for `PriceFeed` and `OutcomeFeed`)—and upgraded `trea_hedge` (`rule_kind = 3`, on-chain `cg_id` storage).
+  - **CoinGecko API Integration:** Added `supabase/functions/pull-quote` (serverless Ed25519 pull-oracle), `supabase/functions/cg-proxy`, 200+ Crypto/xStocks/Event markets, LULD `PriceCollarGuard`, and the survivorship-bias-free Solana DEX Strategy Backtester (`web/src/lib/backtester.ts`).
+  - **New Pages, Indexer & Keeper Tooling:** Added `/oracle`, `/explore`, `/portfolio` (with `tUSDC` faucet), `/leaderboard`, the unified Keeper Console (`pnpm keeper`), `scripts/populate-markets.ts`, `scripts/lp-vault-keeper.ts`, `scripts/perps-indexer.ts`, and `scripts/trea-oracle-bot.ts`.
 
 ---
 
 ## Core Architecture
 
-### 1. Cross-Market Liquidation Shield (`trea_hedge` + `pm_amm` + `velocity`)
-When a trader opens a leveraged perp position (e.g. `SOL-PERP 5x LONG`), Treasol automatically pairs it with an opposing binary outcome market (`NO` below strike for Longs, `YES` above strike for Shorts) and registers an on-chain `HedgePolicy` PDA in `trea_hedge`.
+### 1. Cross-Market Liquidation Shield (`trea_hedge` + `pm_amm` + `trea_perps`)
+When a trader opens a leveraged perp position (e.g. `SOL-PERP 5x LONG`), Treasol can pair it with an opposing binary outcome market (`NO` below strike for Longs, `YES` above strike for Shorts) and register an on-chain `HedgePolicy` PDA in `trea_hedge`.
 - **Direction & Strike Invariant** (`programs/trea-hedge/src/instructions/hedge_policy.rs`): Enforces `is_long != hedge_is_yes` and validates the hedge strike against `entry_price` and `liquidation_price`.
-- **Single-Tx Atomicity** (`buildAtomicPerpHedgeTx` in `web/src/lib/trea-hedge.ts`): Extracts the raw `pm_amm::swap` instruction (`pmClient.ix.swap`), combines it with Velocity Perps order instructions and `register_hedge_policy` into a `VersionedTransaction` (`compileToV0Message` with optional Address Lookup Tables), and simulates atomically (fail-fast, no partial split-tx execution).
+- **Single-Tx Atomicity** (`buildAtomicPerpHedgeTx` in `web/src/lib/trea-hedge.ts`): Combines `trea_oracle` pull-quote verification, `trea_perps` open position, `pm_amm::swap`, and `register_hedge_policy` into a single `VersionedTransaction` (`compileToV0Message`).
 
-### 2. Gaussian-CDF Time-Decaying pm-AMM
-Treasol integrates the `$PREDICT` pm-AMM curve (`web/src/lib/predictive.ts`) where liquidity decays smoothly toward expiry so binary option pricing remains arbitrage-free:
+### 2. Pool-Backstopped Perpetuals (`trea_perps` + `trea_pools`)
+`trea_perps` executes isolated-margin perpetual positions backed directly by `TreaPool #0` (`pool_kind = 0`, PerpBackstop) via CPI (`reserve_for_perp` / `settle_perp_pnl`), guaranteeing payout solvency with `3x` collateral reservation and permissionless `liquidate_position` rewards.
+- **Unified Vaults (`TreaPool #0` & `TreaPool #1`)**: `trea_pools` uses virtual-offset `u128` LP share math to prevent first-depositor inflation attacks, segregating **TreaPool #0 (PerpBackstop)** from **TreaPool #1 (OutcomeLP)** (`pool_kind = 1`).
+- **Auto-LP Keeper (`scripts/lp-vault-keeper.ts`)**: Automatically allocates idle `TreaPool #1` tUSDC into active `pm_amm` markets within per-market caps and deallocates/redeems prior to expiry.
+
+### 3. Gaussian-CDF Time-Decaying pm-AMM
+Treasol integrates the `pm_amm` curve (`web/src/lib/predictive.ts`) where liquidity decays smoothly toward expiry so binary option pricing remains arbitrage-free:
 - **Effective Liquidity**: $L_{\text{eff}} = L_0 \sqrt{T - t}$
 - **Implied YES Probability**: $P(\text{YES}) = \Phi\!\left(\frac{y - x}{L_{\text{eff}}}\right)$, where $\Phi$ is the standard normal CDF
 - **Invariant Curve**: $x = L_{\text{eff}}(u\Phi(u) + \phi(u) - u)$, $y = L_{\text{eff}}(u\Phi(u) + \phi(u))$ with a 2% USDC-leg swap fee and free `YES <-> NO` conversions.
 
-### 3. Trustless Resolution (Zero Admin Veto)
+### 4. Trustless Pull-Oracle & zkTLS Resolution (`trea_oracle` + `trea_hedge`)
 Markets are initialized with a zero-data `resolver_authority` PDA (`[b"authority", market.key()]`) as the sole `pm_amm` resolution authority—no admin key can override outcomes:
-- **Velocity Oracle (`resolve_with_velocity_oracle.rs`)**: Permissionless crank after `expiry` reading `price_e8` and `publish_time` from Velocity's `PythLazerOracle` account.
-- **zkTLS Ed25519 Verification (`resolve_with_zktls.rs`)**: Validates `claim_info_hash == expected_condition_hash` and inspects `sysvar::instructions` to verify that the immediately preceding instruction in the same transaction is a valid `Ed25519SigVerify111111111111111111111111111` precompile call signing `claim_info_hash` with `proof_signature` and a non-zero Reclaim witness public key.
-- **24h Timelocked Dispute Fallback (`admin_resolve_after_grace`)**: If an Event zkTLS market remains unresolved 24 hours past `expiry` (`ADMIN_DISPUTE_GRACE_SECS = 86_400`), `reclaim_verifier.authority` can settle it via `admin_resolve_after_grace` (surfaced as `In Review` in the UI during the grace window).
-
-### 4. Auto-LP Vaults (`Protocol Vault #0` & `Community Vaults`)
-Passive LPs deposit USDC into `LpVault` PDAs (`programs/trea-hedge/src/instructions/lp_vault.rs`) with virtual-offset `u128` share accounting, on-chain per-market allocation caps, idle liquidity buffers, and segregated `accrued_operator_fees` on realized profit (`claim_operator_fees`). The off-chain keeper (`scripts/lp-vault-keeper.ts`) automatically withdraws LP shares before expiry (respecting `alloc_cooldown_secs`), redeems/claims USDC, and rotates freed liquidity into thin/new active `pm_amm` markets in the same tick.
+- **TreaOracle Pull-Quote (`trea_oracle` + `resolve_with_trea_oracle`)**: Stores the exact `cg_id` (`[u8; 32]`) on-chain in `MarketRule` (`382` bytes) and verifies Ed25519-signed CoinGecko prices via `Ed25519SigVerify` sysvar introspection before settling.
+- **zkTLS Ed25519 Verification (`resolve_with_zktls.rs`)**: Validates `claim_info_hash == expected_condition_hash` via `Ed25519SigVerify` over Reclaim witness signatures.
 
 ### 5. Non-Custodial 2-Gate Session & Visual Copilot
 - **Non-Custodial 2-Gate Execution**: Trades sign via an isolated Trading Account keypair encrypted locally with WebCrypto `AES-GCM` + IndexedDB (24h TTL, 60m idle auto-lock, domain-bound `v2` signing message).
-- **Read-Only Visual Copilot**: `supabase/functions/market-agent` routes across Cerebras (`gpt-oss-120b`) and Gemini (`gemini-2.5-flash`) with a `100k tokens/week` per-wallet quota (`ai_token_usage`), analyzing oracle prices, funding rates, and pm-AMM odds to render decision cards with a **Prefill Order Ticket** action—never executing transactions autonomously.
+- **Read-Only Visual Copilot**: `supabase/functions/market-agent` analyzes oracle prices, funding rates, and pm-AMM odds to render decision cards with a **Prefill Order Ticket** action—never executing transactions autonomously.
 
 ---
 
-## Program IDs (Hosted & Local Surfpool Mainnet Fork)
+## Program IDs (Solana Devnet)
 
-Hosted Surfpool RPC: `https://rpc.fokas.id` (selectable in the UI via the **Trea Surfpool Demo** RPC preset; non-localhost deployments default to it automatically).
-
-| Program | Address | Purpose |
-|---|---|---|
-| `trea_hedge` | `2ZBcyqxeFq3VWGuiGK1G2VX3r6irC5wzrqs16HwYm84y` | `MarketRule`, `HedgePolicy`, Velocity & zkTLS Ed25519 resolver |
-| `pm_amm` | `GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y` | Gaussian-CDF binary prediction market AMM |
-| `velocity` | `vELoC1audYbSYVRXn1vPaV8Axoa9oU6BYmNGZZBDZ1P` | Perpetuals margin, vAMM & PythLazerOracle |
-| `trea_core` | `E42yC9FK9ZJyJthH83f3TodsUGQDVGT5nV8gYbQZK5tE` | Vault, permit & conditional TP/SL order helpers |
+| Program | Address | Explorer | Purpose |
+|---|---|---|---|
+| `trea_perps` | `8pwJL9UHpUfa1cyULUYqdHodkjnhR69bTVrkp5h7LHRW` | [Devnet](https://explorer.solana.com/address/8pwJL9UHpUfa1cyULUYqdHodkjnhR69bTVrkp5h7LHRW?cluster=devnet) | Isolated-margin perps, CPI pool settlement & liquidations |
+| `trea_pools` | `Dusb4dQBTLYx1X2KTv4FTvTodUwE1X9WgqgmZ4Gsm5Es` | [Devnet](https://explorer.solana.com/address/Dusb4dQBTLYx1X2KTv4FTvTodUwE1X9WgqgmZ4Gsm5Es?cluster=devnet) | Unified `TreaPool #0` (PerpBackstop), `TreaPool #1` (OutcomeLP) & `tUSDC` faucet |
+| `trea_oracle` | `Ay3dzGuWrKMKGU5BybtjjhzcsMeXKR7fVfejJVSwRZxL` | [Devnet](https://explorer.solana.com/address/Ay3dzGuWrKMKGU5BybtjjhzcsMeXKR7fVfejJVSwRZxL?cluster=devnet) | Ed25519 pull-mode CoinGecko oracle (`PriceFeed` / `OutcomeFeed`) |
+| `trea_hedge` | `2b8BkDPHHQeZTuHtJagp39ktmmHroqip552jw3orpCwa` | [Devnet](https://explorer.solana.com/address/2b8BkDPHHQeZTuHtJagp39ktmmHroqip552jw3orpCwa?cluster=devnet) | `MarketRule` (with on-chain `cg_id`), `HedgePolicy`, `TreaOracle` & zkTLS resolver |
+| `pm_amm` | `GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y` | [Devnet](https://explorer.solana.com/address/GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y?cluster=devnet) | Gaussian-CDF binary prediction market AMM |
+| `tUSDC` Mint | `o1Ex4JVH4pbZiBH9V54xsG9qGV3XxyHp4wGHWfKsVJU` | [Devnet](https://explorer.solana.com/address/o1Ex4JVH4pbZiBH9V54xsG9qGV3XxyHp4wGHWfKsVJU?cluster=devnet) | Devnet test USDC collateral mint (mintable via `/portfolio` Faucet modal) |
 
 ---
 
 ## How CoinGecko API Is Used
 
-CoinGecko API data (`web/src/lib/coingecko.ts`, `web/src/lib/multi-price.ts`) drives market pricing, basis telemetry, and execution context on `/trade`:
-- **Spot Anchor & Perp-Spot Basis (`fetchCoinGeckoSpotPrices`)**: Supplies an independent spot reference price (`CG Anchor`) to compute real-time **Perp-Spot Basis (%)** (highlighted in amber when `|basis| >= 0.35%`) and anti-spike composite pricing alongside Pyth and Velocity.
-- **OHLCV Candlestick History (`fetchCoinGeckoOhlc`)**: Feeds candlestick history on `/trade` and High/Low swing range charts on `/stats`.
-- **Perp Orderbook Depth & Funding (`fetchCoinGeckoPerpOrderBook`)**: Populates live orderbook ticker/spread depth, 24h change, volume, open interest, and funding telemetry.
-- **Attribution**: Every chart, orderbook, leaderboard, and anchor strip displays `Data provided by CoinGecko` linking to `https://www.coingecko.com/en/api`.
+All CoinGecko requests are routed through Supabase Edge Functions (`cg-proxy` and `pull-quote`) so API keys and oracle signing secrets are never exposed to the client:
+- **Live Crypto, Tokenized Stocks (xStocks) & Non-Price Event Feeds**: Feeds 200+ crypto pairs, tokenized xStocks (`NVDA`, `TSLA`, `AAPL`, `GOOG`, `SPY`, `QQQ`, `CRCL`, `MSTR`), and non-price market event feeds (Top Rank, BTC Dominance, Trending, Global Market Cap, 24h Volume) across `/trade`, `/outcomes`, and `/oracle`.
+- **Serverless Atomic Pull-Quote Oracle (`supabase/functions/pull-quote` + `scripts/trea-oracle-bot.ts`)**: Fetches fresh CoinGecko `/simple/price` data and signs Ed25519 `TREA_ORACLE_V1` / `TREA_OUTCOME_V1` payloads verified on-chain via `Ed25519SigVerify` sysvar introspection for `trea_perps` fills and `trea_hedge` market resolution.
+- **LULD Price Collar & Orderbook Anchor (`web/src/lib/priceCollar.ts`, `web/src/lib/coingecko.ts`)**: Enforces LULD order price collars (`5.0%` crypto / `3.0%` stock) and anchors the pool-backstopped `/trade` orderbook ladder and OHLCV candlestick charts (`/coins/{id}/ohlc`).
+- **DEX Strategy Backtester Without Survivorship Bias (`web/src/lib/backtester.ts`, `supabase/functions/market-agent`)**: Evaluates real CoinGecko Onchain Solana pools (`/onchain/networks/solana/tokens/{mint}/pools`, `/new_pools`, `/ohlcv/{timeframe}`, `/trades`)—including `illiquid` and collapsed `dead` pools—rendering an equity simulation chart with Net PnL, Max Drawdown, Win Rate, and liquidity-scaled slippage + fee assumptions.
+- **Attribution**: `CoinGeckoAttribution` (`Data provided by CoinGecko` linking to `https://www.coingecko.com/en/api`) is rendered in the persistent status bar (`web/src/components/RpcStatusBar.tsx`) and backtest artifacts.
 
 ---
 
 ## How Solana Is Used
 
-- **Atomic Perps + Hedge Execution**: Combines Velocity Perps orders, `$PREDICT` pm-AMM swaps, and `trea_hedge::register_hedge_policy` into a single Solana `VersionedTransaction`.
-- **On-Chain Programs & PDAs**: `trea_hedge` enforces `MarketRule`, `HedgePolicy`, zero-admin `resolver_authority` PDAs, `Ed25519SigVerify` zkTLS settlement, and `LpVault` / `VaultMarketAllocation` / `VaultDepositor` accounting.
-- **Wallet & 2-Gate Session**: Users connect any Solana wallet (Phantom/Solflare), fund an isolated Trading Account keypair, and execute popup-free on-chain trades with real-time telemetry on `/stats`.
+- **5 Custom On-Chain Programs on Devnet**: `trea_perps`, `trea_pools`, `trea_oracle`, `trea_hedge`, and `pm_amm` execute and settle perpetuals, unified USDC LP shares, oracle feeds (`PriceFeed` & `OutcomeFeed`), and binary outcome markets directly on Solana Devnet.
+- **Ed25519 Sysvar Introspection & Atomic `VersionedTransaction`**: Pull-oracle price verification and multi-leg Perp + Outcome Wick Shield execution run atomically inside single Solana transactions.
+- **Wallet, 2-Gate Session & On-Chain Indexer**: Users connect any Solana wallet (Phantom/Solflare or Pollar), mint Devnet `tUSDC` from `/portfolio`, trade with an isolated WebCrypto-encrypted Trading Account, and inspect live PDAs, Open Interest, 1h borrow/funding rates, and indexed Devnet trades on `/explore`, `/oracle`, `/vaults/:id`, and `/leaderboard`.
 
 ---
 
@@ -75,87 +91,45 @@ CoinGecko API data (`web/src/lib/coingecko.ts`, `web/src/lib/multi-price.ts`) dr
 
 ---
 
-## Running Locally (Surfpool / Mainnet Fork)
+## Running Locally (Solana Devnet)
 
 1. **Install dependencies**:
    ```bash
    pnpm install
    ```
 2. **Configure environment** (never commit real API keys):
-   - Copy `.env.example` to `.env` (keeper & RPC config)
-   - Copy `web/.env.example` to `web/.env` (frontend Vite config)
-3. **Start Surfpool local mainnet fork & deploy `trea_hedge`**:
+   - Copy `.env.example` to `.env` (Devnet Helius RPC & keeper keypair)
+   - Copy `web/.env.example` to `web/.env` (Vite Supabase & RPC config)
+3. **Run the unified Keeper Console (`TreaOracle` pull-quote + `LP Keeper`)**:
    ```bash
-   surfpool start
-   anchor build -p trea_hedge && anchor deploy -p trea_hedge
+   pnpm keeper
    ```
-4. **Start the Keepers (Oracle + 5m Rolling Markets & Auto-LP Vault)**:
+4. **Populate curated Top 10 Crypto + Top 10 xStocks Outcome markets** (optional, seeds `+200 tUSDC` each):
    ```bash
-   npx tsx scripts/surfpool-velocity-keeper.ts
-   npx tsx scripts/lp-vault-keeper.ts
+   pnpm populate:markets
    ```
-   **Using Live zkTLS (Reclaim Protocol):**
-   - Set `ZKTLS_MODE=live` and either `RECLAIM_ORG_TOKEN` or `RECLAIM_APP_ID` + `RECLAIM_APP_SECRET` in `.env`.
-   - When `ZKTLS_MODE=live` is set in `.env`:
-     - The Outcome verification UI (`ReclaimVerifyPanel` via `/api/reclaim/config`) automatically defaults to **Live zkFetch (`@reclaimprotocol/zk-fetch`)**.
-     - `scripts/surfpool-velocity-keeper.ts` resolves expired Event zkTLS markets using live `ReclaimClient.zkFetch` proofs (otherwise `off` skips event resolution, or `mock` uses mirror proofs).
-     - Run standalone zkTLS & real-case settlement proofs with:
-       ```bash
-       pnpm e2e:zktls            # mirror-mock zkFetch proof flow (pass --live for live zkFetch)
-       pnpm e2e:real-case        # Velocity Oracle + zkTLS end-to-end claimWinnings proof
-       ```
 5. **Run the web app**:
    ```bash
    pnpm dev:web
    ```
 6. **Run tests & production build**:
    ```bash
-   make verify           # 24 Rust tests + 93 TypeScript tests + tsc & Vite build
-   make verify-surfpool  # Verify deployed trea_hedge ELF hash on local Surfpool fork
+   pnpm verify   # cargo test && vitest run && tsc && vite build
    ```
 
 ---
 
-## What Was Built During the Hackathon
+## What Was Built During the Hackathon (1 Dec Onwards)
 
-- **New on-chain program (`programs/trea-hedge`)**: `MarketRule`, `HedgePolicy` direction/strike invariants, zero-data `resolver_authority` PDAs, permissionless `resolve_with_velocity_oracle` & `resolve_with_pyth`, `Ed25519SigVerify` sysvar introspection (`resolve_with_zktls`), and `LpVault` / `VaultMarketAllocation` / `VaultDepositor` virtual-offset `u128` accounting.
-- **Atomic execution & keeper (`web/src/lib/trea-hedge.ts`, `web/src/lib/executePerpWithShield.ts`, `scripts/lp-vault-keeper.ts`)**: Single `VersionedTransaction` (`compileToV0Message`) pairing Velocity Perps orders with `$PREDICT` pm-AMM swaps and `register_hedge_policy`, plus an Auto-LP Vault keeper.
-- **Pro-Terminal UI & risk telemetry (`web/src/pages/`, `web/src/lib/coingecko.ts`)**: `/trade` Perps + Wick Shield with CoinGecko Spot Anchor, Perp-Spot Basis, and OHLCV charts, `/outcomes` & `/outcomes/:marketId`, `/vaults`, and non-custodial 2-gate session encryption (`web/src/lib/tradingAccount.ts`).
-- **External / pre-existing dependencies**: Integrates Velocity Perps (`vELoC1audYbSYVRXn1vPaV8Axoa9oU6BYmNGZZBDZ1P`), `$PREDICT` pm-AMM (`GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y`), and `trea_core` (`E42yC9FK9ZJyJthH83f3TodsUGQDVGT5nV8gYbQZK5tE`).
-
----
-
-## What Works Today (Receipts & Boundaries)
-
-Everything on-chain for `trea_hedge` runs against a **Surfpool mainnet fork** — both the hosted demo RPC (`https://rpc.fokas.id`) and local Surfpool (`http://127.0.0.1:8899`) — rather than Solana `mainnet-beta`. `trea_hedge` is not deployed to `mainnet-beta` as of writing (`web/src/config.ts`).
-
-### Observed & Verified
-- **Hosted Surfpool RPC (`https://rpc.fokas.id`)**: `trea_hedge` (`2ZBcyqxeFq3VWGuiGK1G2VX3r6irC5wzrqs16HwYm84y`) is deployed and executable on the hosted Surfpool fork (`Trea Surfpool Demo` preset in `web/src/config.ts`).
-- **Byte-for-byte Surfpool deployment (`make verify-surfpool`)**: `trea_hedge` (`2ZBcyqxeFq3VWGuiGK1G2VX3r6irC5wzrqs16HwYm84y`) on `http://127.0.0.1:8899` matches `target/deploy/trea_hedge.so` (`SHA-256: dc1099ccfdf4bce12645c3537c8eef1b10075567e192bfd2329c5fb34d2c479d`).
-- **Automated test suite (`make verify`)**:
-  - `cargo test`: **24/24 passed** (`trea-core`: 1, `trea-hedge`: 23 — covering `hedge_policy`, `lp_vault`, `resolve_with_pyth`, `resolve_with_velocity_oracle`, `resolve_with_zktls` including `test_admin_dispute_grace_guard`).
-  - `pnpm test`: **10 test files, 93/93 passed** (Gaussian-CDF `predictive.ts` math, `velocity-perps.ts` multi-instruction tx builder, `executePerpWithShield.ts` atomic v0 tx & fail-fast, `agentPolicy.ts` bounds, `copilot.ts`, `programGuards.ts`, `stableBalance.ts`, `solanaErrors.ts`, `tradingAccount.ts`, `tests/reclaim-verification.test.ts`).
-  - `pnpm build:web`: `tsc && vite build` clean (2,351 modules).
-- **Observed negative-path refusals on Surfpool (`scripts/e2e-shield.ts`)**:
-  - `create_velocity_market` locks `pm_amm` resolution authority to `resolver_authority` PDA (`9F5du5re1ZHNm8FtqhZusMZaMFwH9ZaGx4AayZsm4Caw`).
-  - Manual resolution by creator or admin is rejected on-chain with `Unauthorized (6008)`.
-  - `ResolveWithVelocityOracle` when oracle `publish_time < expiry` is rejected on-chain with `PriceBeforeExpiry (6002)` (`9,915 / 200,000 CU`).
-- **zkTLS payload shaping (`scripts/e2e-zktls.ts`)**: Reclaim proof transforms to on-chain format (`signatureBytesLen: 65`) in mirror-mock mode.
-
-### Built, Not Observed End-to-End on Mainnet-Beta
-- **Mainnet-beta execution of `trea_hedge`**: `trea_hedge` is deployed on the hosted Surfpool mainnet fork (`https://rpc.fokas.id`) and local Surfpool; public `mainnet-beta` clusters reject `trea_hedge` instructions until deployed there.
-- **Live Reclaim witness attestation**: Automated tests exercise Reclaim mirror-mock mode (`mode: "mock"`) and on-chain `Ed25519SigVerify` sysvar checks; live external Reclaim witness network calls depend on external witness availability.
-
-### Deliberately Absent
-- **Autonomous AI execution**: The Visual Copilot (`supabase/functions/market-agent`) is strictly read-only and prefills the order ticket; it never holds keys or signs transactions.
-- **Admin override on market resolution**: `resolver_authority` is a zero-data PDA with no admin veto instruction.
+- **Custom On-Chain Stack (`programs/trea-perps`, `programs/trea-pools`, `programs/trea-oracle`, `programs/trea-hedge`)**: Replaced external perp/oracle mocks with a self-contained Devnet stack featuring `TreaOracle` Ed25519 pull-quotes (`PriceFeed` + non-price `OutcomeFeed`), `TreaPool #0` / `#1` unified `tUSDC` LP vaults, isolated-margin `trea_perps`, and on-chain `cg_id` storage in `MarketRule`.
+- **Serverless Edge Pull-Quote & Visual Copilot (`supabase/functions/pull-quote`, `supabase/functions/market-agent`)**: Added Edge Function Ed25519 quote signing for serverless Devnet fills and a Visual Copilot featuring a survivorship-bias-free Solana DEX backtester with an interactive equity simulation chart.
+- **Curated Market Populator, Unified TUI Keeper & Perps Indexer (`scripts/keeper.mts`, `scripts/populate-markets.ts`, `scripts/perps-indexer.ts`)**: Multi-tab keeper console with automatic `pool_vault_signer` rent top-up, CoinGecko Crypto/xStocks/Event market seeding, and live Devnet transaction indexing into Supabase (`perp_trade_history`, `perp_funding_history`, `get_leaderboard` RPC).
+- **Pro-Terminal UI (`web/src/pages/`)**: `/trade` Perps + Wick Shield with real on-chain OI, 1h borrow rates, and indexed 24h volume/recent trades; `/outcomes` with live 5s CoinGecko hero chart; `/oracle` Crypto/xStocks/Event feed tracker; `/vaults` & `/vaults/:id` with Perps Backed Tickers & pm-AMM Allocations; `/portfolio` with Devnet `tUSDC` Faucet; `/explore` PDA inspector; and `/leaderboard`.
 
 ---
 
-## Engineering Decisions (Why, Not Just What)
+## Limitations & Design Trade-Offs (Devnet / Hackathon Scope)
 
-1. **Single `VersionedTransaction` + Address Lookup Table (`web/src/lib/trea-hedge.ts`)**: Splitting Perp open and pm-AMM hedge into two transactions creates a partial-execution window where a trader holds unhedged leverage. Extracting `pmClient.ix.swap` and compiling with Velocity Perps + `register_hedge_policy` into a v0 message keeps execution atomic inside Solana's 1,232-byte limit.
-2. **Zero-data `resolver_authority` PDA (`programs/trea-hedge/src/instructions/create_*.rs`)**: Passing market authority to `[b"authority", market.key()]` guarantees neither the creator nor protocol admin can override an outcome; only deterministic oracle or zkTLS instructions can CPI-resolve.
-3. **`Ed25519SigVerify` sysvar introspection (`resolve_with_zktls.rs`)**: Verifying Ed25519 signatures directly inside BPF wastes compute units. Requiring the preceding instruction in the same transaction to be the native `Ed25519SigVerify` precompile over `claim_info_hash` keeps verification cheap and trustless.
-4. **Virtual-offset `u128` LP share math (`lp_vault.rs`)**: Standard `assets / total_shares` vaults are vulnerable to first-depositor inflation attacks. Adding virtual offsets and rounding down on both deposit and withdrawal prevents share-price manipulation, while `accrued_operator_fees` isolates fees to realized profit.
-5. **CoinGecko Spot Anchor & Basis guard (`web/src/lib/coingecko.ts`, `RpcStatusBar.tsx`)**: Comparing Velocity perp mark price against CoinGecko spot (`|basis| >= 0.35%` highlighted in amber) and anchoring composite pricing (`multi-price.ts`) surfaces spot-perp divergence alongside live OHLCV charts.
+1. **OHLC Chart Data vs. Internal Trade Indexer**: Historical candlestick charts on `/trade` are sourced from CoinGecko OHLC (`/coins/{id}/ohlc`) rather than an internal Devnet trade indexer, while 24h Volume, Open Interest, 1h Borrow/Funding Rate, and Recent Trades are read live from on-chain `PerpMarket` PDAs and Supabase `perp_trade_history`. Generating artificial wash-trading transactions on Devnet solely to populate 90+ candles across 200+ pairs would hit Devnet RPC rate limits (`429`) and violate hackathon integrity rules against fabricated volume.
+2. **Pool-Backstopped Liquidity Ladder**: Because Devnet orderbooks lack external market makers, the `/trade` orderbook renders a real-time bid/ask depth ladder derived from `TreaPool #0` available USDC liquidity (`total_usdc - reserved_usdc`) anchored around live CoinGecko spot prices.
+3. **Isolated Margin & Payout Cap**: `trea_perps` uses isolated margin per `PerpPosition` PDA and reserves `3x` collateral from `TreaPool #0` on open to guarantee pool solvency.

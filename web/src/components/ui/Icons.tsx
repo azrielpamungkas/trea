@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { API_BASE } from "../../config";
+import { fetchCoinGeckoCatalog } from "../../lib/coingecko";
 
 export function TreasolLogo({ size = 46 }: { size?: number }) {
   const uid = React.useId().replace(/:/g, "");
@@ -479,6 +480,24 @@ const DEXSCREENER_ICON_MAP: Record<string, string> = {
 const dynamicLogoCache = new Map<string, string | null>();
 const dynamicLogoInFlight = new Map<string, Promise<string | null>>();
 
+const STOCK_SYMBOL_ALIAS_TO_CG_ID: Record<string, string> = {
+  nvda: "nvidia-xstock",
+  nvidia: "nvidia-xstock",
+  tsla: "tesla-xstock",
+  tesla: "tesla-xstock",
+  aapl: "apple-xstock",
+  apple: "apple-xstock",
+  goog: "alphabet-xstock",
+  googl: "alphabet-xstock",
+  google: "alphabet-xstock",
+  msft: "microsoft-xstock",
+  amzn: "amazon-xstock",
+  meta: "meta-xstock",
+  coin: "coinbase-xstock",
+  mstr: "microstrategy-xstock",
+  spy: "sp500-xstock",
+};
+
 function fetchDynamicTokenLogo(key: string): Promise<string | null> {
   if (dynamicLogoCache.has(key)) {
     return Promise.resolve(dynamicLogoCache.get(key) ?? null);
@@ -486,20 +505,41 @@ function fetchDynamicTokenLogo(key: string): Promise<string | null> {
   const existing = dynamicLogoInFlight.get(key);
   if (existing) return existing;
 
-  const promise = fetch(`${API_BASE}/market/token-logo/${encodeURIComponent(key)}`)
-    .then((r) => (r.ok ? r.json() : null))
-    .then((json) => {
+  const promise = (async () => {
+    try {
+      const catalog = await fetchCoinGeckoCatalog();
+      const aliasCgId = STOCK_SYMBOL_ALIAS_TO_CG_ID[key];
+      const match = catalog.find((item) => {
+        const sym = item.symbol.toLowerCase();
+        const id = item.id.toLowerCase();
+        return (
+          sym === key ||
+          sym === `${key}x` ||
+          sym === `${key}lx` ||
+          (aliasCgId && id === aliasCgId)
+        );
+      });
+      if (match?.image) {
+        dynamicLogoCache.set(key, match.image);
+        return match.image;
+      }
+    } catch {
+      // fall through to backend token-logo lookup
+    }
+
+    try {
+      const r = await fetch(`${API_BASE}/market/token-logo/${encodeURIComponent(key)}`);
+      const json = r.ok ? await r.json() : null;
       const url = typeof json?.logoUrl === "string" ? json.logoUrl : null;
       dynamicLogoCache.set(key, url);
       return url;
-    })
-    .catch(() => {
+    } catch {
       dynamicLogoCache.set(key, null);
       return null;
-    })
-    .finally(() => {
-      dynamicLogoInFlight.delete(key);
-    });
+    }
+  })().finally(() => {
+    dynamicLogoInFlight.delete(key);
+  });
 
   dynamicLogoInFlight.set(key, promise);
   return promise;
@@ -603,25 +643,13 @@ function TokenBadgeInner({ symbol }: { symbol: string }) {
           />
         </svg>
       );
-    case "aapl":
-    case "apple":
+    case "event":
       return (
-        <div className="flex h-full w-full items-center justify-center bg-white text-[14px] font-extrabold text-black">
-          
-        </div>
-      );
-    case "nvda":
-    case "nvidia":
-      return (
-        <div className="flex h-full w-full items-center justify-center bg-[#76b900] text-[12px] font-extrabold text-white">
-          N
-        </div>
-      );
-    case "goog":
-    case "google":
-      return (
-        <div className="flex h-full w-full items-center justify-center bg-[#ea4335] text-[12px] font-extrabold text-white">
-          G
+        <div className="flex h-full w-full items-center justify-center bg-[#1e2433] text-[#14f195]">
+          <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M3 12h18M12 3a14 14 0 0 1 3.5 9A14 14 0 0 1 12 21a14 14 0 0 1-3.5-9A14 14 0 0 1 12 3z" />
+          </svg>
         </div>
       );
     case "pacifica":

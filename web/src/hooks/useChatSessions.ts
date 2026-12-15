@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { supabase } from "../lib/supabase";
 import type { ChatMessage, ChatSession } from "../types";
 
@@ -11,9 +11,14 @@ export function makeWelcomeMsg(): ChatMessage {
   };
 }
 
+export function hasPersistableChatContent(session: Pick<ChatSession, "title" | "messages">): boolean {
+  const hasUserMsg = session.messages.some((m) => m.sender === "user");
+  return hasUserMsg || (Boolean(session.title) && session.title !== "New Chat");
+}
+
 function makeNewSession(): ChatSession {
   return {
-    id: `sess-${Date.now()}`,
+    id: `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     title: "New Chat",
     messages: [makeWelcomeMsg()],
     archived: false,
@@ -23,6 +28,7 @@ function makeNewSession(): ChatSession {
 
 async function upsertSession(walletAddress: string, session: ChatSession) {
   if (!supabase || !walletAddress) return;
+  if (!hasPersistableChatContent(session)) return;
   await supabase.from("chat_sessions").upsert({
     id: session.id,
     wallet_address: walletAddress,
@@ -35,12 +41,19 @@ async function upsertSession(walletAddress: string, session: ChatSession) {
 }
 
 export function useChatSessions(walletAddress: string) {
-  const [chatSessions, setChatSessions] = useState<ChatSession[]>(() => [makeNewSession()]);
-  const [activeSessionId, setActiveSessionId] = useState<string>("");
-  const [messages, setMessages] = useState<ChatMessage[]>([makeWelcomeMsg()]);
+  const initialDraftRef = useRef<ChatSession | null>(null);
+  if (!initialDraftRef.current) {
+    initialDraftRef.current = makeNewSession();
+  }
+  const persistedIdsRef = useRef<Set<string>>(new Set());
+
+  const [chatSessions, setChatSessions] = useState<ChatSession[]>(() => [initialDraftRef.current!]);
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => initialDraftRef.current!.id);
+  const [messages, setMessages] = useState<ChatMessage[]>(() => initialDraftRef.current!.messages);
 
   useEffect(() => {
     let cancelled = false;
+    persistedIdsRef.current.clear();
 
     async function load() {
       if (supabase && walletAddress) {
@@ -51,18 +64,28 @@ export function useChatSessions(walletAddress: string) {
           .order("updated_at", { ascending: false });
 
         if (!cancelled && !error && Array.isArray(data) && data.length > 0) {
-          const loaded: ChatSession[] = data.map((row) => ({
-            id: row.id,
-            title: row.title,
-            messages: Array.isArray(row.messages) ? row.messages : [makeWelcomeMsg()],
-            archived: Boolean(row.archived),
-            updatedAt: new Date(Number(row.updated_at) || Date.now()).toISOString(),
-          }));
-          setChatSessions(loaded);
-          const firstActive = loaded.find((s) => !s.archived) || loaded[0];
-          setActiveSessionId(firstActive.id);
-          setMessages(firstActive.messages);
-          return;
+          const nonEmptyRows = data.filter((row) => {
+            const msgs = Array.isArray(row.messages) ? (row.messages as ChatMessage[]) : [];
+            return hasPersistableChatContent({ title: String(row.title || "New Chat"), messages: msgs });
+          });
+
+          if (nonEmptyRows.length > 0) {
+            const loaded: ChatSession[] = nonEmptyRows.map((row) => {
+              persistedIdsRef.current.add(row.id);
+              return {
+                id: row.id,
+                title: row.title,
+                messages: Array.isArray(row.messages) ? row.messages : [makeWelcomeMsg()],
+                archived: Boolean(row.archived),
+                updatedAt: new Date(Number(row.updated_at) || Date.now()).toISOString(),
+              };
+            });
+            setChatSessions(loaded);
+            const firstActive = loaded.find((s) => !s.archived) || loaded[0];
+            setActiveSessionId(firstActive.id);
+            setMessages(firstActive.messages);
+            return;
+          }
         }
       }
 
@@ -71,7 +94,6 @@ export function useChatSessions(walletAddress: string) {
       setChatSessions([fresh]);
       setActiveSessionId(fresh.id);
       setMessages(fresh.messages);
-      void upsertSession(walletAddress, fresh);
     }
 
     void load();
@@ -84,34 +106,46 @@ export function useChatSessions(walletAddress: string) {
     if (!activeSessionId) return;
     setChatSessions((prev) => {
       const firstUser = messages.find((m) => m.sender === "user");
-      let changedSession: ChatSession | null = null;
+      let sessionToPersist: ChatSession | null = null;
       const updated = prev.map((s) => {
         if (s.id !== activeSessionId) return s;
+        if (s.messages === messages) return s;
         const autoTitle =
           s.title === "New Chat" && firstUser
             ? firstUser.text.slice(0, 32) + (firstUser.text.length > 32 ? "..." : "")
             : s.title;
-        changedSession = {
+        const nextSession: ChatSession = {
           ...s,
           title: autoTitle,
           messages,
           updatedAt: new Date().toISOString(),
         };
-        return changedSession;
+        if (hasPersistableChatContent(nextSession)) {
+          persistedIdsRef.current.add(nextSession.id);
+          sessionToPersist = nextSession;
+        }
+        return nextSession;
       });
-      if (changedSession) {
-        void upsertSession(walletAddress, changedSession);
+      if (sessionToPersist) {
+        void upsertSession(walletAddress, sessionToPersist);
       }
       return updated;
     });
   }, [messages, activeSessionId, walletAddress]);
 
   const handleNewSession = () => {
+    const existingEmpty = chatSessions.find(
+      (s) => !s.archived && !hasPersistableChatContent(s)
+    );
+    if (existingEmpty) {
+      setActiveSessionId(existingEmpty.id);
+      setMessages(existingEmpty.messages);
+      return;
+    }
     const fresh = makeNewSession();
     setChatSessions((prev) => [fresh, ...prev]);
     setActiveSessionId(fresh.id);
     setMessages(fresh.messages);
-    void upsertSession(walletAddress, fresh);
   };
 
   const handleSelectSession = (sessionId: string) => {
@@ -126,7 +160,10 @@ export function useChatSessions(walletAddress: string) {
       prev.map((s) => {
         if (s.id !== sessionId) return s;
         const next = { ...s, title, updatedAt: new Date().toISOString() };
-        void upsertSession(walletAddress, next);
+        if (hasPersistableChatContent(next)) {
+          persistedIdsRef.current.add(next.id);
+          void upsertSession(walletAddress, next);
+        }
         return next;
       })
     );
@@ -137,14 +174,18 @@ export function useChatSessions(walletAddress: string) {
       prev.map((s) => {
         if (s.id !== sessionId) return s;
         const next = { ...s, archived: !s.archived, updatedAt: new Date().toISOString() };
-        void upsertSession(walletAddress, next);
+        if (persistedIdsRef.current.has(next.id) || hasPersistableChatContent(next)) {
+          persistedIdsRef.current.add(next.id);
+          void upsertSession(walletAddress, next);
+        }
         return next;
       })
     );
   };
 
   const handleDeleteSession = (sessionId: string) => {
-    if (supabase && walletAddress) {
+    if (supabase && walletAddress && persistedIdsRef.current.has(sessionId)) {
+      persistedIdsRef.current.delete(sessionId);
       void supabase.from("chat_sessions").delete().eq("id", sessionId);
     }
     setChatSessions((prev) => {
@@ -153,9 +194,6 @@ export function useChatSessions(walletAddress: string) {
       if (activeSessionId === sessionId) {
         setActiveSessionId(next[0].id);
         setMessages(next[0].messages);
-      }
-      if (remaining.length === 0) {
-        void upsertSession(walletAddress, next[0]);
       }
       return next;
     });

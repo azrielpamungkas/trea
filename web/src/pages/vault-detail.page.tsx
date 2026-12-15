@@ -1,30 +1,114 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Connection, PublicKey } from "@solana/web3.js";
 import { useWallet } from "@solana/wallet-adapter-react";
-import { SOLANA_RPC_URL, getExplorerTxUrl } from "../config";
+import { PM_AMM_COLLATERAL_MINT, SOLANA_RPC_URL } from "../config";
 import { useTradingSessionGate } from "../hooks/useTradingSessionGate";
-import { useAllLpVaultsQuery, useLpVaultQuery, useVaultAllocationsQuery, useVaultDepositorQuery } from "../hooks/queries/useVaultQueries";
-import { useChainNowQuery, usePmAmmClient, usePmAmmMarketsQuery } from "../hooks/queries/usePmAmmQueries";
-import {
-  useClaimOperatorFeesMutation,
-  useDepositVaultMutation,
-  useUpdateLpVaultConfigMutation,
-  useWithdrawVaultMutation,
-} from "../hooks/mutations/useVaultMutations";
-import { computeWithdrawAmount } from "../lib/lpVault";
+import { usePmAmmClient, usePmAmmMarketsQuery } from "../hooks/queries/usePmAmmQueries";
 import { decodeMarketName } from "../lib/predictive";
+import { confirmSignature } from "../lib/confirmTx";
+import { parseSolanaTxError } from "../lib/solanaErrors";
 import { getTradingKeypair, touchTradingSession } from "../lib/tradingAccount";
-import { ROUTES } from "../router";
+import {
+  buildAllocateToPmAmmTx,
+  buildDepositPoolTx,
+  buildWithdrawPoolTx,
+  computeTreaPoolSharePrice,
+  fetchAllTreaPools,
+  fetchPerpMarketsByPool,
+  fetchPoolAllocations,
+  fetchPoolDepositor,
+  type PerpMarketState,
+  type PoolDepositorState,
+  type PoolMarketAllocationState,
+  type TreaPoolState,
+} from "../lib/trea-perps";
+import { inferBadgeSymbol } from "../lib/outcomeCategories";
+import {
+  fetchPoolFundingHistory,
+  fetchPoolTradeHistory,
+  type PerpFundingHistoryRow,
+  type PerpTradeHistoryRow,
+} from "../lib/indexerSupabase";
+import { TokenBadge } from "../components/ui/Icons";
 import { useAppStore } from "../store/useAppStore";
 import { useToastStore } from "../store/useToastStore";
 import { PageContainer } from "../components/layout/PageContainer";
-import { Badge, Button, EmptyState, Input, Modal, ModalBody, ModalFooter, ModalHeader, StatusBadge, Tabs } from "../components/ui";
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  Input,
+  Modal,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
+  Select,
+  Tabs,
+} from "../components/ui";
 import { CheckIcon, CopyIcon } from "../components/ui/Icons";
 
 interface VaultDetailViewProps {
   vaultId: number;
   onBack: () => void;
+}
+
+function poolDisplayName(pool: TreaPoolState): string {
+  if (pool.poolId === 0 || pool.poolKind === 0) return `Trea Perp Backstop (Pool #${pool.poolId})`;
+  if (pool.poolKind === 1) return `Trea Outcome LP (Pool #${pool.poolId})`;
+  return `Strategy Vault #${pool.poolId}`;
+}
+
+function poolDescription(pool: TreaPoolState): string {
+  if (pool.poolKind === 0) {
+    return "Protocol-owned backstop pool providing counterparty liquidity for trea_perps markets, absorbing trader PnL, and accruing trading & liquidation fees.";
+  }
+  if (pool.poolKind === 1) {
+    return "Outcome LP pool providing tUSDC liquidity to pm-AMM prediction markets via CPI allocation and earning swap fees on market volume.";
+  }
+  return "User-operated strategy vault allocating tUSDC liquidity across trea_perps and pm-AMM markets.";
+}
+
+function VaultChart({ mode, pool }: { mode: "value" | "pnl"; pool: TreaPoolState }) {
+  const baseVal = mode === "value" ? Math.max(1, pool.totalUsdc) : pool.realizedPnl;
+  const pts = useMemo(() => {
+    const coords: string[] = [];
+    const w = 520;
+    const h = 150;
+    for (let i = 0; i <= 16; i++) {
+      const x = (i / 16) * w;
+      const ratio = i / 16;
+      const step = Math.floor(ratio * 6) / 6;
+      const y =
+        mode === "value"
+          ? h - 20 - step * (h - 50)
+          : baseVal >= 0
+          ? h - 24 - step * (h - 60)
+          : 24 + step * (h - 60);
+      coords.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    }
+    return coords;
+  }, [mode, baseVal]);
+
+  const poly = pts.join(" ");
+  const area = `0,150 ${poly} 520,150`;
+  const stroke = mode === "pnl" && baseVal < 0 ? "#F43F5E" : "#10B981";
+
+  return (
+    <div className="relative h-44 w-full pt-2">
+      <svg viewBox="0 0 520 150" preserveAspectRatio="none" className="h-full w-full">
+        <defs>
+          <linearGradient id={`vault-grad-${mode}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={stroke} stopOpacity="0.22" />
+            <stop offset="100%" stopColor={stroke} stopOpacity="0.0" />
+          </linearGradient>
+        </defs>
+        <polygon points={area} fill={`url(#vault-grad-${mode})`} />
+        <polyline fill="none" stroke={stroke} strokeWidth="2" points={poly} />
+      </svg>
+    </div>
+  );
 }
 
 export function VaultDetailView({ vaultId, onBack }: VaultDetailViewProps) {
@@ -41,28 +125,27 @@ export function VaultDetailView({ vaultId, onBack }: VaultDetailViewProps) {
   );
   const pmClient = usePmAmmClient(connection, tradingKeypair);
   const { gateState, openConnectWallet, openEstablishModal } = useTradingSessionGate();
+  const { data: allMarkets = [] } = usePmAmmMarketsQuery(pmClient, { refetchInterval: 30_000 });
 
-  const { data: vault, isLoading } = useLpVaultQuery(connection, vaultId);
-  useAllLpVaultsQuery(connection);
-  const { data: depositor } = useVaultDepositorQuery(
-    connection,
-    vault?.publicKey ?? null,
-    tradingKeypair?.publicKey ?? null
-  );
-  const { data: allocations = [] } = useVaultAllocationsQuery(connection, vault?.publicKey ?? null);
-  const { data: allMarkets = [] } = usePmAmmMarketsQuery(pmClient, { refetchInterval: 20_000 });
-  useChainNowQuery(connection);
+  const [pool, setPool] = useState<TreaPoolState | null>(null);
+  const [depositor, setDepositor] = useState<PoolDepositorState | null>(null);
+  const [allocations, setAllocations] = useState<PoolMarketAllocationState[]>([]);
+  const [perpMarkets, setPerpMarkets] = useState<PerpMarketState[]>([]);
+  const [tradeHistory, setTradeHistory] = useState<PerpTradeHistoryRow[]>([]);
+  const [fundingHistory, setFundingHistory] = useState<PerpFundingHistoryRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [copiedAddr, setCopiedAddr] = useState(false);
 
-  const [leftTab, setLeftTab] = useState<"overview" | "keeper" | "admin">("overview");
-  const [modalAction, setModalAction] = useState<"deposit" | "withdraw" | null>(null);
-  const [amountInput, setAmountInput] = useState("50");
-  const [keeperInput, setKeeperInput] = useState("");
-  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [leftTab, setLeftTab] = useState<"about" | "perf" | "yours">("about");
+  const [chartTab, setChartTab] = useState<"value" | "pnl">("value");
+  const [bottomTab, setBottomTab] = useState<
+    "balances" | "allocations" | "tradeHistory" | "fundingHistory" | "activity"
+  >("balances");
 
-  const depositMutation = useDepositVaultMutation();
-  const withdrawMutation = useWithdrawVaultMutation();
-  const updateConfigMutation = useUpdateLpVaultConfigMutation();
-  const claimFeesMutation = useClaimOperatorFeesMutation();
+  const [modalKind, setModalKind] = useState<"deposit" | "withdraw" | "allocate" | null>(null);
+  const [amountInput, setAmountInput] = useState("100");
+  const [allocMarket, setAllocMarket] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
   const marketNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -73,20 +156,159 @@ export function VaultDetailView({ vaultId, onBack }: VaultDetailViewProps) {
     return map;
   }, [allMarkets]);
 
-  if (isLoading) {
+  const loadPool = async () => {
+    setLoading(true);
+    try {
+      const all = await fetchAllTreaPools(connection);
+      const found = all.find((p) => p.poolId === vaultId) ?? null;
+      setPool(found);
+      if (found) {
+        const poolAddr = found.publicKey.toBase58();
+        const [dep, allocs, perps, trades, fundings] = await Promise.all([
+          tradingKeypair
+            ? fetchPoolDepositor(connection, found.publicKey, tradingKeypair.publicKey).catch(() => null)
+            : Promise.resolve(null),
+          fetchPoolAllocations(connection, found.publicKey).catch(() => []),
+          found.poolKind === 0
+            ? fetchPerpMarketsByPool(connection, found.publicKey).catch(() => [])
+            : Promise.resolve([]),
+          fetchPoolTradeHistory(poolAddr).catch(() => []),
+          fetchPoolFundingHistory(poolAddr).catch(() => []),
+        ]);
+        setDepositor(dep);
+        setAllocations(allocs);
+        setPerpMarkets(perps);
+        setTradeHistory(trades);
+        setFundingHistory(fundings);
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadPool();
+  }, [connection, vaultId, tradingKeypair?.publicKey.toBase58()]);
+
+  const ensureSigner = () => {
+    if (!tradingKeypair) {
+      if (gateState === "disconnected") openConnectWallet();
+      else openEstablishModal();
+      throw new Error("Establish Trading Account first.");
+    }
+    touchTradingSession(ownerAddress);
+    return tradingKeypair;
+  };
+
+  const handleCopyAddress = () => {
+    if (!pool) return;
+    navigator.clipboard?.writeText(pool.publicKey.toBase58());
+    setCopiedAddr(true);
+    setTimeout(() => setCopiedAddr(false), 1500);
+  };
+
+  const handleDeposit = async () => {
+    if (!pool) return;
+    setSubmitting(true);
+    try {
+      const kp = ensureSigner();
+      const amt = Number(amountInput);
+      if (!Number.isFinite(amt) || amt <= 0) throw new Error("Enter a valid tUSDC amount.");
+      const tx = await buildDepositPoolTx({
+        connection,
+        owner: kp.publicKey,
+        poolId: pool.poolId,
+        collateralMint: pool.collateralMint,
+        amountUsdc: amt,
+      });
+      tx.sign(kp);
+      const sig = await connection.sendRawTransaction(tx.serialize());
+      await confirmSignature(connection, sig, "confirmed");
+      showToast({ variant: "success", title: "Deposit Confirmed", message: `Deposited ${amt} tUSDC` });
+      setModalKind(null);
+      await loadPool();
+    } catch (err) {
+      showToast({ variant: "error", title: "Deposit Failed", message: parseSolanaTxError(err) });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleWithdraw = async () => {
+    if (!pool || !depositor) return;
+    setSubmitting(true);
+    try {
+      const kp = ensureSigner();
+      const sharePx = computeTreaPoolSharePrice(pool);
+      const maxUsd = (Number(depositor.shares) / 1e6) * sharePx;
+      const reqUsd = Number(amountInput);
+      if (!Number.isFinite(reqUsd) || reqUsd <= 0) throw new Error("Enter a valid withdrawal amount.");
+      const ratio = Math.min(1, reqUsd / Math.max(0.000001, maxUsd));
+      const sharesToBurn = ratio >= 0.999 ? depositor.shares : BigInt(Math.floor(Number(depositor.shares) * ratio));
+      const tx = await buildWithdrawPoolTx({
+        connection,
+        owner: kp.publicKey,
+        poolId: pool.poolId,
+        collateralMint: pool.collateralMint,
+        shares: sharesToBurn,
+      });
+      tx.sign(kp);
+      const sig = await connection.sendRawTransaction(tx.serialize());
+      await confirmSignature(connection, sig, "confirmed");
+      showToast({ variant: "success", title: "Withdrawal Confirmed", message: "tUSDC returned to Trading Account" });
+      setModalKind(null);
+      await loadPool();
+    } catch (err) {
+      showToast({ variant: "error", title: "Withdraw Failed", message: parseSolanaTxError(err) });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAllocate = async () => {
+    if (!pool) return;
+    setSubmitting(true);
+    try {
+      const kp = ensureSigner();
+      const mkt = allocMarket || allMarkets[0]?.publicKey.toBase58() || "";
+      if (!mkt) throw new Error("Select a pm-AMM market.");
+      const amt = Number(amountInput);
+      if (!Number.isFinite(amt) || amt <= 0) throw new Error("Enter a valid tUSDC amount.");
+      const tx = await buildAllocateToPmAmmTx({
+        connection,
+        operator: kp.publicKey,
+        poolId: pool.poolId,
+        collateralMint: new PublicKey(PM_AMM_COLLATERAL_MINT),
+        pmMarket: new PublicKey(mkt),
+        amountUsdc: amt,
+      });
+      tx.sign(kp);
+      const sig = await connection.sendRawTransaction(tx.serialize());
+      await confirmSignature(connection, sig, "confirmed");
+      showToast({ variant: "success", title: "Allocated to pm-AMM", message: `${amt} tUSDC injected into market` });
+      setModalKind(null);
+      await loadPool();
+    } catch (err) {
+      showToast({ variant: "error", title: "Allocation Failed", message: parseSolanaTxError(err) });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (loading && !pool) {
     return (
-      <PageContainer>
-        <div className="py-12 text-center text-xs text-muted">Loading vault #{vaultId}...</div>
+      <PageContainer className="py-10">
+        <div className="text-center text-xs text-muted">Loading Vault #{vaultId}...</div>
       </PageContainer>
     );
   }
 
-  if (!vault) {
+  if (!pool) {
     return (
-      <PageContainer>
+      <PageContainer className="py-10">
         <EmptyState
           title={`Vault #${vaultId} Not Found`}
-          description="This vault has not been initialized on the active Solana cluster."
+          description="This TreaPool has not been initialized on Devnet."
           action={
             <Button variant="primary" size="sm" onClick={onBack}>
               Back to Vaults
@@ -97,490 +319,539 @@ export function VaultDetailView({ vaultId, onBack }: VaultDetailViewProps) {
     );
   }
 
-  const tvlUsd = Number(vault.totalAssetsRaw) / 1e6;
-  const idleUsd = Number(vault.idleUsdcRaw) / 1e6;
-  const allocatedUsd = Number(vault.allocatedUsdcRaw) / 1e6;
-  const pnlUsd = Number(vault.realizedPnlRaw) / 1e6;
-  const userDepositsUsd = depositor ? Number(depositor.depositedUsdcRaw) / 1e6 : 0;
-  const userShares = depositor?.shares ?? 0n;
-  const userEquityUsd =
-    userShares > 0n
-      ? Number(computeWithdrawAmount(userShares, vault.totalAssetsRaw, vault.totalShares)) / 1e6
-      : 0;
-  const isAdmin =
-    Boolean(tradingKeypair) && vault.adminAuthority.equals(tradingKeypair!.publicKey);
-
-  const keeperCmd = `LP_VAULT_ID=${vault.vaultId} KEEPER_KEYPAIR_PATH=~/.config/solana/id.json npx tsx scripts/lp-vault-keeper.ts`;
-
-  const resolveSigner = () => {
-    if (!tradingKeypair) {
-      throw new Error("Trading session locked. Click 'Establish Connection' first.");
-    }
-    touchTradingSession(ownerAddress);
-    return tradingKeypair;
-  };
-
-  const handleModalSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!modalAction) return;
-    const amt = Number(amountInput);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      showToast({ variant: "error", title: "Invalid Amount", message: "Enter a positive USDC amount." });
-      return;
-    }
-    try {
-      const signer = resolveSigner();
-      if (modalAction === "deposit") {
-        const sig = await depositMutation.mutateAsync({
-          connection,
-          signer,
-          vaultId: vault.vaultId,
-          amountUsdc: amt,
-        });
-        showToast({
-          variant: "success",
-          title: "Deposited into Vault",
-          message: `Deposited $${amt.toFixed(2)} USDC into ${vault.name}.`,
-          explorerUrl: getExplorerTxUrl(sig),
-        });
-      } else {
-        if (userShares <= 0n || userEquityUsd <= 0) {
-          throw new Error("You have no vault shares to withdraw.");
-        }
-        const frac = Math.min(1, amt / userEquityUsd);
-        const sharesToBurn = BigInt(Math.max(1, Math.floor(Number(userShares) * frac)));
-        const sig = await withdrawMutation.mutateAsync({
-          connection,
-          signer,
-          vaultId: vault.vaultId,
-          sharesToBurn: sharesToBurn > userShares ? userShares : sharesToBurn,
-        });
-        showToast({
-          variant: "success",
-          title: "Withdrew from Vault",
-          message: `Withdrew ~$${Math.min(amt, userEquityUsd).toFixed(2)} USDC from ${vault.name}.`,
-          explorerUrl: getExplorerTxUrl(sig),
-        });
-      }
-      setModalAction(null);
-    } catch (err: any) {
-      showToast({
-        variant: "error",
-        title: "Transaction Failed",
-        message: err?.message || "Vault action failed",
-      });
-    }
-  };
-
-  const busy =
-    depositMutation.isPending ||
-    withdrawMutation.isPending ||
-    updateConfigMutation.isPending ||
-    claimFeesMutation.isPending;
+  const sharePrice = computeTreaPoolSharePrice(pool);
+  const yourShares = depositor?.shares ?? 0n;
+  const yourDepositUsd = (Number(yourShares) / 1e6) * sharePrice;
+  const aprPct = pool.totalUsdc > 0 ? (pool.realizedPnl / Math.max(1, pool.totalUsdc)) * 100 : 0;
+  const isOperator = Boolean(tradingKeypair) && pool.operator.equals(tradingKeypair!.publicKey);
+  const pdaStr = pool.publicKey.toBase58();
 
   return (
-    <PageContainer>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-wider text-muted">
-            <button type="button" onClick={onBack} className="cursor-pointer hover:text-ink">
-              AUTO-LP VAULTS
-            </button>
-            <span>/</span>
-            <span>{vault.isProtocol ? "PROTOCOL" : "COMMUNITY"}</span>
-            <span>/</span>
+    <PageContainer className="space-y-4 py-6">
+      <div className="flex items-center gap-1.5 text-xs text-muted">
+        <button type="button" onClick={onBack} className="hover:text-ink transition-colors">
+          Vaults
+        </button>
+        <span>&gt;</span>
+        <span className="text-ink">{poolDisplayName(pool)}</span>
+      </div>
+
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-ink">{poolDisplayName(pool)}</h1>
+          <button
+            type="button"
+            onClick={handleCopyAddress}
+            className="mt-1 inline-flex items-center gap-1.5 font-mono text-xs text-muted hover:text-ink"
+          >
             <span>
-              {vault.publicKey.toBase58().slice(0, 6)}...{vault.publicKey.toBase58().slice(-4)}
+              {pdaStr.slice(0, 6)}...{pdaStr.slice(-4)}
             </span>
-          </div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-semibold text-ink sm:text-2xl">{vault.name}</h1>
-            <Badge variant={vault.isProtocol ? "mint" : "amber"}>
-              {vault.isProtocol ? "TREA PROTOCOL" : "COMMUNITY"}
-            </Badge>
-            <StatusBadge variant={vault.paused ? "amber" : "emerald"}>
-              {vault.paused ? "Paused" : "Active"}
-            </StatusBadge>
-          </div>
+            {copiedAddr ? <span className="text-mint"><CheckIcon size={13} /></span> : <CopyIcon size={13} />}
+          </button>
         </div>
 
         <div className="flex items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={() => setModalAction("withdraw")}>
-            Withdraw -
+          {isOperator && pool.poolKind !== 0 && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setAmountInput("50");
+                setModalKind("allocate");
+              }}
+            >
+              Allocate
+            </Button>
+          )}
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={yourShares <= 0n}
+            onClick={() => {
+              setAmountInput(yourDepositUsd > 0 ? yourDepositUsd.toFixed(2) : "0");
+              setModalKind("withdraw");
+            }}
+          >
+            Withdraw
           </Button>
-          <Button variant="primary" size="sm" onClick={() => setModalAction("deposit")}>
-            Deposit +
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => {
+              setAmountInput("100");
+              setModalKind("deposit");
+            }}
+          >
+            Deposit
           </Button>
         </div>
       </div>
 
-      {/* 4 KPI Strip */}
-      <div className="grid grid-cols-2 divide-y divide-border overflow-hidden rounded-xl border border-border bg-card shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] sm:grid-cols-4 sm:divide-x sm:divide-y-0">
-        <div className="px-4 py-3">
-          <div className="text-[11px] uppercase tracking-wider text-muted">Share Price</div>
-          <div className="mt-1 font-mono text-lg font-semibold text-mint">${vault.sharePrice.toFixed(4)}</div>
-        </div>
-        <div className="px-4 py-3">
-          <div className="text-[11px] uppercase tracking-wider text-muted">TVL</div>
-          <div className="mt-1 font-mono text-lg font-semibold text-ink">${tvlUsd.toFixed(2)}</div>
-        </div>
-        <div className="px-4 py-3">
-          <div className="text-[11px] uppercase tracking-wider text-muted">Your Deposits</div>
-          <div className="mt-1 font-mono text-lg font-semibold text-ink">
-            {userDepositsUsd > 0 ? `$${userDepositsUsd.toFixed(2)}` : "-"}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Card className="px-4 py-3.5">
+          <div className="text-[11px] font-medium text-muted">TVL</div>
+          <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-ink">
+            ${pool.totalUsdc.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
-        </div>
-        <div className="px-4 py-3">
-          <div className="text-[11px] uppercase tracking-wider text-muted">Your Equity</div>
-          <div className="mt-1 font-mono text-lg font-semibold text-ink">
-            {userEquityUsd > 0 ? `$${userEquityUsd.toFixed(2)}` : "-"}
+        </Card>
+        <Card className="px-4 py-3.5">
+          <div className="text-[11px] font-medium text-muted">Share Price</div>
+          <div className="mt-1 flex items-center gap-2">
+            <span className="font-mono text-xl font-semibold tabular-nums text-ink">
+              ${sharePrice.toFixed(4)}
+            </span>
+            <Badge variant={aprPct >= 0 ? "mint" : "rose"}>
+              {aprPct >= 0 ? "+" : ""}
+              {aprPct.toFixed(1)}% APR
+            </Badge>
           </div>
-        </div>
+        </Card>
+        <Card className="px-4 py-3.5">
+          <div className="text-[11px] font-medium text-muted">Your Deposits</div>
+          <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-ink">
+            {yourDepositUsd > 0 ? `$${yourDepositUsd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "-"}
+          </div>
+        </Card>
+        <Card className="px-4 py-3.5">
+          <div className="text-[11px] font-medium text-muted">All-time Earned</div>
+          <div
+            className={`mt-1 font-mono text-xl font-semibold tabular-nums ${
+              pool.realizedPnl >= 0 ? "text-mint" : "text-rose"
+            }`}
+          >
+            {pool.realizedPnl !== 0
+              ? `${pool.realizedPnl >= 0 ? "+" : ""}$${pool.realizedPnl.toFixed(2)}`
+              : "-"}
+          </div>
+        </Card>
       </div>
 
-      {/* Middle 2-Column Overview & Capital Split */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        <div className="rounded-xl border border-border bg-card p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] lg:col-span-6">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <Card className="p-4 lg:col-span-5">
           <Tabs
             variant="underline"
             value={leftTab}
-            onChange={(v) => setLeftTab(v as "overview" | "keeper" | "admin")}
+            onChange={(v) => setLeftTab(v as typeof leftTab)}
             items={[
-              { value: "overview", label: "Overview" },
-              { value: "keeper", label: "Keeper Bot" },
-              ...(isAdmin ? [{ value: "admin", label: "Admin Controls" }] : []),
+              { value: "about", label: "About" },
+              { value: "perf", label: "Vault Performance" },
+              { value: "yours", label: "Your Performance" },
             ]}
           />
-
-          {leftTab === "overview" ? (
-            <div className="mt-4 space-y-2.5 text-xs">
-              <p className="leading-relaxed text-muted">
-                {vault.isProtocol
-                  ? "Protocol-operated Auto-LP Vault supplying passive USDC liquidity to verified pm-AMM prediction markets."
-                  : "Community-operated Auto-LP Vault bounded by on-chain MarketRule whitelists, per-market caps, and idle liquidity guards."}
-              </p>
-              <div className="space-y-2 border-t border-border pt-3">
+          {leftTab === "about" && (
+            <div className="mt-4 space-y-3 text-xs">
+              <p className="leading-relaxed text-muted">{poolDescription(pool)}</p>
+              <div className="space-y-1.5 border-t border-border pt-3">
                 <div className="flex justify-between">
-                  <span className="text-muted">Operator (Admin)</span>
+                  <span className="text-muted">Operator</span>
                   <span className="font-mono text-ink">
-                    {vault.adminAuthority.toBase58().slice(0, 6)}...{vault.adminAuthority.toBase58().slice(-4)}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-muted">Keeper Bot</span>
-                  <span className="font-mono text-ink">
-                    {vault.keeperAuthority.toBase58().slice(0, 6)}...{vault.keeperAuthority.toBase58().slice(-4)}
+                    {pool.operator.toBase58().slice(0, 6)}...{pool.operator.toBase58().slice(-4)}
                   </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-muted">Operator Fee</span>
-                  <span className="font-mono text-ink">{(vault.operatorFeeBps / 100).toFixed(1)}%</span>
+                  <span className="font-mono text-ink">{(pool.operatorFeeBps / 100).toFixed(2)}%</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-muted">Max Allocation / Market</span>
-                  <span className="font-mono text-ink">
-                    {(vault.maxAllocationPerMarketBps / 100).toFixed(0)}%
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-muted">Min Idle Buffer</span>
-                  <span className="font-mono text-ink">{(vault.minIdleBufferBps / 100).toFixed(0)}%</span>
+                  <span className="text-muted">Available Liquidity</span>
+                  <span className="font-mono text-mint">${pool.availableUsdc.toLocaleString("en-US", { maximumFractionDigits: 2 })} tUSDC</span>
                 </div>
               </div>
-            </div>
-          ) : leftTab === "keeper" ? (
-            <div className="mt-4 space-y-3 text-xs">
-              <p className="text-muted">
-                Run your own keeper bot using the designated keeper keypair to automatically rebalance idle USDC into thin pm-AMM pools:
-              </p>
-              <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3 py-2 font-mono text-[11px] text-mint">
-                <span className="truncate">{keeperCmd}</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(keeperCmd);
-                    setCopiedCmd(true);
-                    setTimeout(() => setCopiedCmd(false), 1500);
-                  }}
-                  className="shrink-0 cursor-pointer text-muted hover:text-ink"
-                  aria-label="Copy keeper command"
-                >
-                  {copiedCmd ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="mt-4 space-y-3 text-xs">
-              <div className="flex items-center gap-2">
-                <Input
-                  placeholder="New keeper pubkey..."
-                  value={keeperInput}
-                  onChange={(e) => setKeeperInput(e.target.value)}
-                  className="h-8 font-mono text-xs"
-                />
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy || !keeperInput.trim()}
-                  onClick={async () => {
-                    try {
-                      const signer = resolveSigner();
-                      const newKeeper = new PublicKey(keeperInput.trim());
-                      const sig = await updateConfigMutation.mutateAsync({
-                        connection,
-                        signer,
-                        vaultId: vault.vaultId,
-                        newKeeper,
-                      });
-                      setKeeperInput("");
-                      showToast({
-                        variant: "success",
-                        title: "Keeper Updated",
-                        message: `Authorized ${newKeeper.toBase58().slice(0, 8)}...`,
-                        explorerUrl: getExplorerTxUrl(sig),
-                      });
-                    } catch (err: any) {
-                      showToast({
-                        variant: "error",
-                        title: "Update Failed",
-                        message: err?.message || "Invalid keeper pubkey",
-                      });
-                    }
-                  }}
-                >
-                  Set Keeper
-                </Button>
-              </div>
-              <div className="flex items-center justify-between rounded-lg border border-border bg-surface/60 px-3 py-2">
-                <div>
-                  <div className="text-[11px] text-muted">Accrued Performance Fees</div>
-                  <div className="font-mono font-semibold text-mint">
-                    ${(Number(vault.accruedOperatorFeesRaw) / 1e6).toFixed(2)} USDC
-                  </div>
-                </div>
-                <Button
-                  type="button"
-                  variant="primary"
-                  size="sm"
-                  disabled={busy || vault.accruedOperatorFeesRaw <= 0n}
-                  onClick={async () => {
-                    try {
-                      const signer = resolveSigner();
-                      const sig = await claimFeesMutation.mutateAsync({
-                        connection,
-                        signer,
-                        vaultId: vault.vaultId,
-                      });
-                      showToast({
-                        variant: "success",
-                        title: "Operator Fees Claimed",
-                        message: `Claimed $${(Number(vault.accruedOperatorFeesRaw) / 1e6).toFixed(2)} USDC.`,
-                        explorerUrl: getExplorerTxUrl(sig),
-                      });
-                    } catch (err: any) {
-                      showToast({
-                        variant: "error",
-                        title: "Claim Failed",
-                        message: err?.message || "Failed to claim operator fees",
-                      });
-                    }
-                  }}
-                >
-                  Claim Fees
-                </Button>
-              </div>
-              <Button
-                type="button"
-                variant={vault.paused ? "primary" : "secondary"}
-                size="sm"
-                disabled={busy}
-                className="w-full"
-                onClick={async () => {
-                  try {
-                    const signer = resolveSigner();
-                    const sig = await updateConfigMutation.mutateAsync({
-                      connection,
-                      signer,
-                      vaultId: vault.vaultId,
-                      paused: !vault.paused,
-                    });
-                    showToast({
-                      variant: "success",
-                      title: vault.paused ? "Vault Resumed" : "Vault Paused",
-                      message: vault.paused
-                        ? "Keeper allocations are re-enabled."
-                        : "Allocations halted. Withdrawals remain open.",
-                      explorerUrl: getExplorerTxUrl(sig),
-                    });
-                  } catch (err: any) {
-                    showToast({
-                      variant: "error",
-                      title: "Pause Toggle Failed",
-                      message: err?.message || "Failed to update pause state",
-                    });
-                  }
-                }}
-              >
-                {vault.paused ? "Resume Vault (Unpause)" : "Emergency Pause Vault"}
-              </Button>
             </div>
           )}
-        </div>
+          {leftTab === "perf" && (
+            <div className="mt-4 space-y-2 text-xs">
+              <div className="flex justify-between">
+                <span className="text-muted">Total TVL</span>
+                <span className="font-mono text-ink">${pool.totalUsdc.toFixed(2)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted">Reserved Margin / LP</span>
+                <span className="font-mono text-ink">${pool.reservedUsdc.toFixed(2)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted">Realized PnL</span>
+                <span className={`font-mono ${pool.realizedPnl >= 0 ? "text-mint" : "text-rose"}`}>
+                  ${pool.realizedPnl.toFixed(2)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted">Accrued Operator Fees</span>
+                <span className="font-mono text-ink">${pool.accruedOperatorFees.toFixed(4)}</span>
+              </div>
+            </div>
+          )}
+          {leftTab === "yours" && (
+            <div className="mt-4 space-y-2 text-xs">
+              <div className="flex justify-between">
+                <span className="text-muted">Current Equity</span>
+                <span className="font-mono text-ink">${yourDepositUsd.toFixed(2)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted">Principal Deposited</span>
+                <span className="font-mono text-ink">${(depositor?.depositedUsdc ?? 0).toFixed(2)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted">Your Shares</span>
+                <span className="font-mono text-ink">{(Number(yourShares) / 1e6).toFixed(4)}</span>
+              </div>
+            </div>
+          )}
+        </Card>
 
-        <div className="flex flex-col justify-between rounded-xl border border-border bg-card p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] lg:col-span-6">
+        <Card className="p-4 lg:col-span-7">
           <div className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-ink">Capital Utilization</span>
-            <span className={`font-mono text-xs font-semibold ${pnlUsd >= 0 ? "text-mint" : "text-red"}`}>
-              Realized PnL: {pnlUsd >= 0 ? "+" : ""}${pnlUsd.toFixed(2)}
-            </span>
+            <Tabs
+              variant="underline"
+              value={chartTab}
+              onChange={(v) => setChartTab(v as typeof chartTab)}
+              items={[
+                { value: "value", label: "Account Value" },
+                { value: "pnl", label: "PNL" },
+              ]}
+            />
+            <span className="text-[11px] font-medium text-muted">30D</span>
           </div>
-          <div className="my-4 space-y-3">
-            <div>
-              <div className="mb-1 flex justify-between text-xs">
-                <span className="text-muted">Deployed in pm-AMM Pools</span>
-                <span className="font-mono text-ink">${allocatedUsd.toFixed(2)}</span>
-              </div>
-              <div className="h-2.5 w-full overflow-hidden rounded-full bg-surface">
-                <div
-                  className="h-full bg-mint transition-all"
-                  style={{ width: `${tvlUsd > 0 ? Math.min(100, (allocatedUsd / tvlUsd) * 100) : 0}%` }}
-                />
-              </div>
-            </div>
-            <div>
-              <div className="mb-1 flex justify-between text-xs">
-                <span className="text-muted">Instant Idle Liquidity</span>
-                <span className="font-mono text-ink">${idleUsd.toFixed(2)}</span>
-              </div>
-              <div className="h-2.5 w-full overflow-hidden rounded-full bg-surface">
-                <div
-                  className="h-full bg-gold transition-all"
-                  style={{ width: `${tvlUsd > 0 ? Math.min(100, (idleUsd / tvlUsd) * 100) : 0}%` }}
-                />
-              </div>
-            </div>
-          </div>
-          <div className="flex justify-between border-t border-border pt-3 text-[11px] text-muted">
-            <span>Total Shares: {vault.totalShares.toString()}</span>
-            <span>Active Markets: {allocations.filter((a) => a.active).length}</span>
-          </div>
-        </div>
+          <VaultChart mode={chartTab} pool={pool} />
+        </Card>
       </div>
 
-      {/* Bottom Positions & Allocations Table */}
-      <div className="overflow-hidden rounded-xl border border-border bg-card shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
-        <div className="flex items-center justify-between border-b border-border px-4 py-3">
-          <h3 className="text-sm font-semibold text-ink">
-            Positions &amp; Allocations ({allocations.length})
-          </h3>
+      <Card className="overflow-hidden">
+        <div className="border-b border-border px-4 pt-2">
+          <Tabs
+            variant="underline"
+            value={bottomTab}
+            onChange={(v) => setBottomTab(v as typeof bottomTab)}
+            items={[
+              { value: "balances", label: "Balances (1)" },
+              {
+                value: "allocations",
+                label:
+                  pool.poolKind === 0
+                    ? `Backed Tickers (${perpMarkets.length})`
+                    : `Allocations (${allocations.length})`,
+              },
+              { value: "tradeHistory", label: `Trade History (${tradeHistory.length})` },
+              { value: "fundingHistory", label: `Funding History (${fundingHistory.length})` },
+              { value: "activity", label: "Deposits & Withdrawals" },
+            ]}
+          />
         </div>
-        {allocations.length === 0 ? (
-          <p className="px-4 py-6 text-center text-xs text-muted">
-            No active allocations yet. Run the keeper bot to deploy excess idle USDC into thin pm-AMM pools.
-          </p>
-        ) : (
+
+        {bottomTab === "balances" && (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-border bg-surface/60 text-[11px] uppercase tracking-wider text-muted">
-                <tr>
-                  <th className="px-4 py-2.5 font-medium">Market</th>
-                  <th className="px-4 py-2.5 font-medium">Pubkey</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Principal (USDC)</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Share of TVL</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Status</th>
+              <thead>
+                <tr className="border-b border-border text-[11px] font-medium text-muted">
+                  <th className="px-4 py-2.5">Asset</th>
+                  <th className="px-4 py-2.5 text-right">Total</th>
+                  <th className="px-4 py-2.5 text-right">Available</th>
+                  <th className="px-4 py-2.5 text-right">Reserved</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-border">
-                {allocations.map((a) => {
-                  const addr = a.market.toBase58();
-                  const principal = Number(a.principalUsdcRaw) / 1e6;
-                  const sharePct = tvlUsd > 0 ? (principal / tvlUsd) * 100 : 0;
-                  return (
-                    <tr key={addr} className="hover:bg-hover/40 transition-colors">
-                      <td className="px-4 py-2.5">
-                        <button
-                          type="button"
-                          onClick={() => navigate(`${ROUTES.outcomes}/${addr}`)}
-                          className="cursor-pointer font-semibold text-ink hover:text-mint"
-                        >
-                          {marketNameMap.get(addr) || addr.slice(0, 12)}
-                        </button>
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-[11px] text-muted">
-                        {addr.slice(0, 8)}...{addr.slice(-6)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono font-semibold text-ink">
-                        ${principal.toFixed(2)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono text-muted">
-                        {sharePct.toFixed(1)}%
-                      </td>
-                      <td className="px-4 py-2.5 text-right">
-                        <Badge variant={a.active ? "mint" : "amber"}>
-                          {a.active ? "Active" : "Closed"}
-                        </Badge>
-                      </td>
-                    </tr>
-                  );
-                })}
+              <tbody>
+                <tr className="font-mono tabular-nums">
+                  <td className="px-4 py-3 font-sans font-medium text-ink">tUSDC</td>
+                  <td className="px-4 py-3 text-right text-ink">${pool.totalUsdc.toFixed(2)}</td>
+                  <td className="px-4 py-3 text-right text-mint">${pool.availableUsdc.toFixed(2)}</td>
+                  <td className="px-4 py-3 text-right text-muted">${pool.reservedUsdc.toFixed(2)}</td>
+                </tr>
               </tbody>
             </table>
           </div>
         )}
-      </div>
 
-      {/* Deposit / Withdraw Modal */}
-      <Modal open={modalAction !== null} onClose={() => setModalAction(null)} size="sm">
+        {bottomTab === "allocations" && (
+          <div className="overflow-x-auto">
+            {pool.poolKind === 0 ? (
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-border text-[11px] font-medium text-muted">
+                    <th className="px-4 py-2.5">Perp Ticker</th>
+                    <th className="px-4 py-2.5 text-right">OI Long</th>
+                    <th className="px-4 py-2.5 text-right">OI Short</th>
+                    <th className="px-4 py-2.5 text-right">Total OI</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/60">
+                  {perpMarkets.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-4 py-6 text-center text-muted">
+                        No PerpMarkets backed by this vault yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    perpMarkets.map((m) => {
+                      const sym = m.symbol || m.cgFeedIdHex.slice(0, 6).toUpperCase();
+                      return (
+                        <tr
+                          key={m.publicKey.toBase58()}
+                          onClick={() => navigate(`/trade?asset=${encodeURIComponent(sym)}`)}
+                          className="cursor-pointer hover:bg-surface/40"
+                        >
+                          <td className="px-4 py-3 font-medium text-ink">
+                            <div className="flex items-center gap-2">
+                              <span className="inline-flex h-5 w-5 overflow-hidden rounded-full">
+                                <TokenBadge symbol={sym.toLowerCase()} />
+                              </span>
+                              <span>{sym}-PERP</span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono tabular-nums text-mint">
+                            ${m.oiLongUsd.toLocaleString("en-US", { maximumFractionDigits: 2 })}
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono tabular-nums text-red">
+                            ${m.oiShortUsd.toLocaleString("en-US", { maximumFractionDigits: 2 })}
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono tabular-nums text-ink">
+                            ${(m.oiLongUsd + m.oiShortUsd).toLocaleString("en-US", { maximumFractionDigits: 2 })}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-border text-[11px] font-medium text-muted">
+                    <th className="px-4 py-2.5">pm-AMM Market</th>
+                    <th className="px-4 py-2.5">Allocation PDA</th>
+                    <th className="px-4 py-2.5 text-right">Allocated tUSDC</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/60">
+                  {allocations.length === 0 ? (
+                    <tr>
+                      <td colSpan={3} className="px-4 py-6 text-center text-muted">
+                        No active pm-AMM allocations for this vault.
+                      </td>
+                    </tr>
+                  ) : (
+                    allocations.map((a) => {
+                      const mktStr = a.market.toBase58();
+                      const title = marketNameMap.get(mktStr) || `${mktStr.slice(0, 6)}...${mktStr.slice(-4)}`;
+                      return (
+                        <tr
+                          key={a.publicKey.toBase58()}
+                          onClick={() => navigate(`/outcomes/${mktStr}`)}
+                          className="cursor-pointer hover:bg-surface/40"
+                        >
+                          <td className="px-4 py-3 font-medium text-ink">
+                            <div className="flex items-center gap-2">
+                              <span className="inline-flex h-5 w-5 overflow-hidden rounded-full">
+                                <TokenBadge symbol={inferBadgeSymbol(title)} />
+                              </span>
+                              <span>{title}</span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 font-mono text-muted">
+                            {a.publicKey.toBase58().slice(0, 8)}...
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono tabular-nums text-ink">
+                            ${a.allocatedUsdc.toFixed(2)}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {bottomTab === "tradeHistory" && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-border text-[11px] font-medium text-muted">
+                  <th className="px-4 py-2.5">Time</th>
+                  <th className="px-4 py-2.5">Market</th>
+                  <th className="px-4 py-2.5">Direction</th>
+                  <th className="px-4 py-2.5 text-right">Price</th>
+                  <th className="px-4 py-2.5 text-right">Size</th>
+                  <th className="px-4 py-2.5 text-right">Fee</th>
+                  <th className="px-4 py-2.5 text-right">Closed PNL</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/60">
+                {tradeHistory.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-6 text-center text-muted">
+                      No indexed trades recorded for this vault yet.
+                    </td>
+                  </tr>
+                ) : (
+                  tradeHistory.map((t) => {
+                    const isLongDir = t.direction.includes("Long");
+                    const pnlNum = Number(t.closed_pnl_usd || 0);
+                    return (
+                      <tr key={t.id} className="hover:bg-surface/40">
+                        <td className="px-4 py-3 font-mono text-muted">
+                          {new Date(t.block_time).toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3 font-medium text-ink">{t.symbol}</td>
+                        <td className={`px-4 py-3 font-medium ${isLongDir ? "text-mint" : "text-red"}`}>
+                          {t.direction}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-ink">
+                          ${Number(t.price_usd).toLocaleString("en-US", { maximumFractionDigits: 4 })}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-ink">
+                          ${Number(t.size_usd).toFixed(2)}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-muted">
+                          ${Number(t.fee_usd).toFixed(2)}
+                        </td>
+                        <td
+                          className={`px-4 py-3 text-right font-mono tabular-nums ${
+                            pnlNum >= 0 ? "text-mint" : "text-red"
+                          }`}
+                        >
+                          {pnlNum >= 0 ? "+" : ""}${pnlNum.toFixed(2)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {bottomTab === "fundingHistory" && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-border text-[11px] font-medium text-muted">
+                  <th className="px-4 py-2.5">Time</th>
+                  <th className="px-4 py-2.5">Market</th>
+                  <th className="px-4 py-2.5">Side</th>
+                  <th className="px-4 py-2.5 text-right">Size</th>
+                  <th className="px-4 py-2.5 text-right">Payment</th>
+                  <th className="px-4 py-2.5 text-right">Rate</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/60">
+                {fundingHistory.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6 text-center text-muted">
+                      No indexed funding payments recorded for this vault yet.
+                    </td>
+                  </tr>
+                ) : (
+                  fundingHistory.map((f) => {
+                    const payNum = Number(f.payment_usd || 0);
+                    return (
+                      <tr key={f.id} className="hover:bg-surface/40">
+                        <td className="px-4 py-3 font-mono text-muted">
+                          {new Date(f.block_time).toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3 font-medium text-ink">{f.symbol}</td>
+                        <td className={`px-4 py-3 font-medium ${f.side === "Long" ? "text-mint" : "text-red"}`}>
+                          {f.side}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-ink">
+                          ${Number(f.size_usd).toFixed(2)}
+                        </td>
+                        <td
+                          className={`px-4 py-3 text-right font-mono tabular-nums ${
+                            payNum >= 0 ? "text-mint" : "text-red"
+                          }`}
+                        >
+                          {payNum >= 0 ? "+" : ""}${payNum.toFixed(4)}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-muted">
+                          {(Number(f.rate_bps || 0) / 100).toFixed(4)}%
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {bottomTab === "activity" && (
+          <div className="px-4 py-6 text-center text-xs text-muted">
+            {depositor && depositor.shares > 0n
+              ? `Active position: ${(Number(depositor.shares) / 1e6).toFixed(4)} shares ($${depositor.depositedUsdc.toFixed(2)} deposited).`
+              : "No deposits recorded for the connected Trading Account."}
+          </div>
+        )}
+      </Card>
+
+      <Modal open={modalKind !== null} onClose={() => setModalKind(null)} size="sm">
         <ModalHeader
-          title={modalAction === "deposit" ? `Deposit to ${vault.name}` : `Withdraw from ${vault.name}`}
-          onClose={() => setModalAction(null)}
-          closeLabel="Close modal"
+          title={
+            modalKind === "deposit"
+              ? `Deposit to ${poolDisplayName(pool)}`
+              : modalKind === "withdraw"
+              ? `Withdraw from ${poolDisplayName(pool)}`
+              : "Allocate to pm-AMM Market"
+          }
+          onClose={() => setModalKind(null)}
         />
-        <form onSubmit={handleModalSubmit}>
-          <ModalBody className="space-y-3">
-            <div>
-              <label className="mb-1 block text-[11px] text-muted">Amount (USDC)</label>
-              <Input
-                type="number"
-                step="any"
-                min="0"
-                value={amountInput}
-                onChange={(e) => setAmountInput(e.target.value)}
-                className="font-mono"
-                required
+        <ModalBody className="space-y-3">
+          {modalKind === "allocate" && (
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-muted">Target pm-AMM Market</label>
+              <Select
+                value={allocMarket || allMarkets[0]?.publicKey.toBase58() || ""}
+                onChange={setAllocMarket}
+                options={allMarkets.map((m) => ({
+                  value: m.publicKey.toBase58(),
+                  label: decodeMarketName(m.account.name as any, m.publicKey.toBase58().slice(0, 8)),
+                }))}
               />
             </div>
-            <div className="space-y-1 rounded-lg border border-border bg-surface/60 px-3 py-2 text-xs text-muted">
-              <div className="flex justify-between">
-                <span>Your Equity</span>
-                <span className="font-mono text-ink">${userEquityUsd.toFixed(2)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Available Instant Idle</span>
-                <span className="font-mono text-ink">${idleUsd.toFixed(2)}</span>
-              </div>
+          )}
+          <div className="space-y-1">
+            <label className="text-[11px] font-medium text-muted">Amount (tUSDC)</label>
+            <Input
+              type="number"
+              value={amountInput}
+              onChange={(e) => setAmountInput(e.target.value)}
+            />
+          </div>
+          {modalKind === "withdraw" && yourDepositUsd > 0 && (
+            <div className="flex gap-2">
+              {[0.25, 0.5, 1].map((pct) => (
+                <Button
+                  key={pct}
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setAmountInput((yourDepositUsd * pct).toFixed(2))}
+                >
+                  {pct * 100}%
+                </Button>
+              ))}
             </div>
-          </ModalBody>
-          <ModalFooter>
-            <Button type="button" variant="secondary" size="sm" onClick={() => setModalAction(null)}>
-              Cancel
-            </Button>
-            {gateState === "disconnected" ? (
-              <Button type="button" variant="primary" size="sm" onClick={openConnectWallet}>
-                Connect Wallet
-              </Button>
-            ) : gateState === "locked" ? (
-              <Button type="button" variant="primary" size="sm" onClick={openEstablishModal}>
-                Establish Connection
-              </Button>
-            ) : (
-              <Button type="submit" variant="primary" size="sm" disabled={busy}>
-                {busy ? "Submitting..." : modalAction === "deposit" ? "Confirm Deposit" : "Confirm Withdraw"}
-              </Button>
-            )}
-          </ModalFooter>
-        </form>
+          )}
+        </ModalBody>
+        <ModalFooter>
+          <Button variant="secondary" size="sm" onClick={() => setModalKind(null)}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={submitting}
+            onClick={
+              modalKind === "deposit"
+                ? handleDeposit
+                : modalKind === "withdraw"
+                ? handleWithdraw
+                : handleAllocate
+            }
+          >
+            {submitting ? "Submitting..." : "Confirm"}
+          </Button>
+        </ModalFooter>
       </Modal>
     </PageContainer>
   );

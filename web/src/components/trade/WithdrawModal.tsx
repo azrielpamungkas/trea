@@ -10,7 +10,6 @@ interface WithdrawModalProps {
   mainWalletAddress: string;
   availableSol: number;
   availableUsdc: number;
-  availableUsdt: number;
   busy: boolean;
   statusMsg?: string | null;
   onWithdraw: (amount: number, asset: DepositAsset) => Promise<void> | void;
@@ -27,7 +26,6 @@ export function WithdrawModal({
   mainWalletAddress,
   availableSol,
   availableUsdc,
-  availableUsdt,
   busy,
   statusMsg,
   onWithdraw,
@@ -41,9 +39,7 @@ export function WithdrawModal({
   const maxBalance =
     asset === "SOL"
       ? Math.max(0, availableSol - 0.0001)
-      : asset === "USDT"
-        ? availableUsdt
-        : availableUsdc;
+      : availableUsdc;
 
   const parsedAmount = Number(amount) || 0;
   const canSubmit =
@@ -95,8 +91,7 @@ export function WithdrawModal({
             align="right"
             menuMinWidth={200}
             options={[
-              { value: "USDC", label: "USDC (pm-AMM / Spot)" },
-              { value: "USDT", label: "USDT (Perps Collateral)" },
+              { value: "USDC", label: "USDC (Perps & pm-AMM)" },
               { value: "SOL", label: "SOL (Gas / Rent)" },
             ]}
             className="px-1.5 py-0.5 font-semibold text-ink"
